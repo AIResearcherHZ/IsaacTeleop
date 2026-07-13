@@ -1,7 +1,8 @@
 # 完整双臂+双手重定向示例:两个 SE3 重定向器控制左右臂末端位姿,两个灵巧手重定向器控制手指,
 # 最后用 TensorReorderer 拼成 Isaac Lab 需要的单个动作向量。
 # 测试:先启动 CloudXR 运行时(python -m isaacteleop.cloudxr --accept-eula),
-# 再 python full_bimanual_reordering_example.py,戴上 VR 头显后终端打印动作张量。
+# 再 python full_bimanual_reordering_example.py,戴上 VR 头显后终端打印动作张量,
+# 浏览器打开 http://localhost:8090(--viz-port 可改)查看实时手部骨骼与关节可视化。
 
 import sys
 import time
@@ -22,6 +23,18 @@ from isaacteleop.retargeters import (
 from isaacteleop.retargeting_engine.interface import OutputCombiner
 from isaacteleop.teleop_session_manager import TeleopSession, TeleopSessionConfig
 from isaacteleop.retargeting_engine_ui import MultiRetargeterTuningUIImGui
+from isaacteleop.retargeting_engine.tensor_types import HandInputIndex
+
+from debug_viz_server import DebugVizServer
+
+
+def extract_hand_skeleton(group):
+    if group.is_none:
+        return None
+    return {
+        "pos": np.from_dlpack(group[HandInputIndex.JOINT_POSITIONS]).tolist(),
+        "valid": np.from_dlpack(group[HandInputIndex.JOINT_VALID]).tolist(),
+    }
 
 
 def main():
@@ -42,6 +55,12 @@ def main():
     )
     parser.add_argument(
         "--enable-tuning", action="store_true", help="Enable retargeting tuning UI"
+    )
+    parser.add_argument(
+        "--viz-port",
+        type=int,
+        default=8090,
+        help="Port for the live debug visualization web page",
     )
     args = parser.parse_args()
 
@@ -161,7 +180,13 @@ def main():
         }
     )
 
-    pipeline = OutputCombiner({"action": reorderer_connected.output("output")})
+    pipeline = OutputCombiner(
+        {
+            "action": reorderer_connected.output("output"),
+            "left_hand_raw": hands.output(HandsSource.LEFT),
+            "right_hand_raw": hands.output(HandsSource.RIGHT),
+        }
+    )
 
 
     session_config = TeleopSessionConfig(
@@ -185,7 +210,11 @@ def main():
     else:
         ui_context = contextlib.nullcontext(SimpleNamespace(is_running=lambda: True))
 
-    with ui_context as ui:
+    left_names = left_arm_elements + list(left_hand_retargeter._hand_joint_names)
+    right_names = right_arm_elements + list(right_hand_retargeter._hand_joint_names)
+    left_dim = len(left_names)
+
+    with DebugVizServer(port=args.viz_port) as viz, ui_context as ui:
         with TeleopSession(session_config) as session:
             start_time = time.time()
 
@@ -196,6 +225,17 @@ def main():
                 result = session.step()
 
                 action_tensor = result["action"][0]
+
+                viz.publish(
+                    session.frame_count,
+                    session.get_elapsed_time(),
+                    left_names,
+                    right_names,
+                    [float(v) for v in action_tensor[:left_dim]],
+                    [float(v) for v in action_tensor[left_dim:]],
+                    extract_hand_skeleton(result["left_hand_raw"]),
+                    extract_hand_skeleton(result["right_hand_raw"]),
+                )
 
                 if session.frame_count % 60 == 0:
                     elapsed = session.get_elapsed_time()

@@ -249,6 +249,9 @@ class Se3AbsRetargeter(BaseRetargeter):
                     ]
                 )
         else:
+            if not bool(inp[ControllerInputIndex.GRIP_IS_VALID]):
+                ee_pose[0] = self._last_pose
+                return
             grip_pos = np.from_dlpack(inp[ControllerInputIndex.GRIP_POSITION])
             grip_ori = np.from_dlpack(
                 inp[ControllerInputIndex.GRIP_ORIENTATION]
@@ -384,6 +387,9 @@ class Se3RelRetargeter(BaseRetargeter):
                 ]
             )
         else:
+            if not bool(inp[ControllerInputIndex.GRIP_IS_VALID]):
+                ee_delta[0] = np.zeros(6, dtype=np.float32)
+                return
             grip_pos = np.from_dlpack(inp[ControllerInputIndex.GRIP_POSITION])
             grip_ori = np.from_dlpack(inp[ControllerInputIndex.GRIP_ORIENTATION])
             wrist = np.concatenate([grip_pos, grip_ori])
