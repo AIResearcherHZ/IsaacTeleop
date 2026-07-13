@@ -1,5 +1,5 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: Apache-2.0
+# 调试可视化服务器:在本地开一个网页服务,示例运行时把手部骨骼和重定向后的关节角实时推送到浏览器 3D 显示。
+# 使用:不单独运行,由示例(如 dex_bimanual_example.py)自动启动;示例跑起来后浏览器打开 http://localhost:8090 查看。
 
 import json
 import queue

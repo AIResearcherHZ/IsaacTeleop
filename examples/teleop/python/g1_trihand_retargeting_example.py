@@ -1,22 +1,11 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: Apache-2.0
+# G1 三指手示例:把 VR 手柄的扳机/摇杆输入重定向成宇树 G1 机器人三指手的关节角度。
+# 测试:先启动 CloudXR 运行时(python -m isaacteleop.cloudxr --accept-eula),
+# 再 python g1_trihand_retargeting_example.py,手持手柄按扳机看终端打印的手指关节值。
 
-"""
-G1 TriHand Retargeting Example
-
-Demonstrates using the TriHandMotionControllerRetargeter module to retarget motion controller
-inputs to G1 robot hand joints.
-
-This example shows:
-1. TriHandMotionControllerRetargeter - Simple VR controller-based hand control for G1 TriHand
-"""
-
-import argparse
 import sys
 import time
 from pathlib import Path
 
-from cloudxr_compat import CloudXRLauncher
 from isaacteleop.retargeting_engine.deviceio_source_nodes import ControllersSource
 from isaacteleop.retargeters import (
     TriHandMotionControllerRetargeter,
@@ -32,11 +21,6 @@ PLUGIN_ROOT_ID = "synthetic_hands"
 
 
 def example_trihand_motion_controller():
-    """Run TriHandMotionControllerRetargeter example with VR controllers."""
-    parser = argparse.ArgumentParser(description=__doc__)
-    CloudXRLauncher.add_launcher_arguments(parser)
-    args = parser.parse_args()
-
     print("\n" + "=" * 80)
     print("  TriHandMotionControllerRetargeter Example")
     print("=" * 80)
@@ -45,10 +29,8 @@ def example_trihand_motion_controller():
     print("- Squeeze: Controls middle finger")
     print("- Both: Controls thumb\n")
 
-    # Create controllers source (tracker is internal)
     controllers = ControllersSource(name="controllers")
 
-    # Configure TriHandMotionControllerRetargeter for G1 7-DOF hand
     hand_joint_names = [
         "thumb_rotation",
         "thumb_proximal",
@@ -59,7 +41,6 @@ def example_trihand_motion_controller():
         "middle_distal",
     ]
 
-    # Create left hand controller
     left_config = TriHandMotionControllerConfig(
         hand_joint_names=hand_joint_names,
         controller_side="left",
@@ -68,12 +49,10 @@ def example_trihand_motion_controller():
         left_config, name="trihand_motion_left"
     )
 
-    # Connect left controller to source
     connected_left = left_controller.connect(
         {ControllersSource.LEFT: controllers.output(ControllersSource.LEFT)}
     )
 
-    # Create right hand controller
     right_config = TriHandMotionControllerConfig(
         hand_joint_names=hand_joint_names,
         controller_side="right",
@@ -82,14 +61,10 @@ def example_trihand_motion_controller():
         right_config, name="trihand_motion_right"
     )
 
-    # Connect right controller to source
     connected_right = right_controller.connect(
         {ControllersSource.RIGHT: controllers.output(ControllersSource.RIGHT)}
     )
 
-    # ==================================================================
-    # Create and run TeleopSession
-    # ==================================================================
 
     combined_pipeline = OutputCombiner(
         {
@@ -100,11 +75,10 @@ def example_trihand_motion_controller():
 
     session_config = TeleopSessionConfig(
         app_name="TriHandMotionControllerRetargeterExample",
-        trackers=[],  # Auto-discovered from pipeline
+        trackers=[],
         pipeline=combined_pipeline,
     )
 
-    # Configure Plugins
     plugins = []
     if PLUGIN_ROOT_DIR.exists():
         from isaacteleop.teleop_session_manager import PluginConfig
@@ -118,11 +92,7 @@ def example_trihand_motion_controller():
         )
     session_config.plugins = plugins
 
-    with (
-        CloudXRLauncher.launch_context(args),
-        TeleopSession(session_config) as session,
-    ):
-        # No session injection needed
+    with TeleopSession(session_config) as session:
 
         run_motion_controller_loop(session)
 
@@ -130,7 +100,6 @@ def example_trihand_motion_controller():
 
 
 def run_motion_controller_loop(session):
-    """Run the motion controller loop."""
     start_time = time.time()
     frame_count = 0
 
@@ -138,23 +107,18 @@ def run_motion_controller_loop(session):
     print("=" * 80)
 
     while time.time() - start_time < 20.0:
-        # Execute retargeting graph
         result = session.step()
 
-        # Access output joint angles
         joints_left = result["left_hand"]
         joints_right = result["right_hand"]
 
-        # Print every 0.5 seconds
         if frame_count % 30 == 0:
             elapsed = session.get_elapsed_time()
 
-            # Left hand (thumb, index, middle)
             l_thumb = joints_left[0]
             l_index = joints_left[3]
             l_middle = joints_left[5]
 
-            # Right hand (thumb, index, middle)
             r_thumb = joints_right[0]
             r_index = joints_right[3]
             r_middle = joints_right[5]
@@ -164,14 +128,13 @@ def run_motion_controller_loop(session):
             )
 
         frame_count += 1
-        time.sleep(0.016)  # ~60 FPS
+        time.sleep(0.016)
 
     print("=" * 80)
     print(f"✓ Completed {frame_count} frames in {time.time() - start_time:.1f}s")
 
 
 def main():
-    """Main entry point."""
     return example_trihand_motion_controller()
 
 

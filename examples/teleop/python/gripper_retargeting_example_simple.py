@@ -1,20 +1,12 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: Apache-2.0
+# 简化版夹爪重定向示例:用 TeleopSession 最少的代码跑通夹爪控制,适合入门参考。
+# 测试:先启动 CloudXR 运行时(python -m isaacteleop.cloudxr --accept-eula),
+# 再 python gripper_retargeting_example_simple.py,捏合手指看终端打印的夹爪状态。
 
-"""
-Simplified Gripper Retargeting Example
-
-Demonstrates using TeleopSession with the new retargeting engine.
-Minimal boilerplate - just configure and run!
-"""
-
-import argparse
 import sys
 import time
 from pathlib import Path
 import isaacteleop.deviceio as deviceio
 
-from cloudxr_compat import CloudXRLauncher
 from isaacteleop.retargeters import (
     GripperRetargeter,
     GripperRetargeterConfig,
@@ -33,13 +25,6 @@ PLUGIN_ROOT_ID = "synthetic_hands"
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    CloudXRLauncher.add_launcher_arguments(parser)
-    args = parser.parse_args()
-
-    # ==================================================================
-    # Setup: Create standard inputs (trackers + sources)
-    # ==================================================================
 
     hand_tracker = deviceio.HandTracker()
     controller_tracker = deviceio.ControllerTracker()
@@ -48,9 +33,6 @@ def main():
     hands = sources["hands"]
     controllers = sources["controllers"]
 
-    # ==================================================================
-    # Build Retargeting Pipeline
-    # ==================================================================
 
     retargeter_config = GripperRetargeterConfig()
     gripper = GripperRetargeter(retargeter_config, name="gripper")
@@ -61,9 +43,6 @@ def main():
         }
     )
 
-    # ==================================================================
-    # Configure Plugins (optional)
-    # ==================================================================
 
     plugins = []
     if PLUGIN_ROOT_DIR.exists():
@@ -75,19 +54,15 @@ def main():
             )
         )
 
-    # ==================================================================
-    # Create and run TeleopSession
-    # ==================================================================
 
     config = TeleopSessionConfig(
         app_name="GripperRetargetingSimple",
-        trackers=[],  # Empty list if using new sources
+        trackers=[],
         pipeline=pipeline,
         plugins=plugins,
     )
 
-    with CloudXRLauncher.launch_context(args), TeleopSession(config) as session:
-        # No session injection needed
+    with TeleopSession(config) as session:
 
         print("\n" + "=" * 60)
         print("Gripper Retargeting - Squeeze triggers to control grippers")
@@ -96,18 +71,15 @@ def main():
         start_time = time.time()
 
         while time.time() - start_time < 20.0:
-            # Run one iteration (updates trackers + executes pipeline)
             result = session.step()
 
-            # Get gripper values
             right = result["gripper_command"][0]
 
-            # Print status every 0.5 seconds
             if session.frame_count % 30 == 0:
                 elapsed = session.get_elapsed_time()
                 print(f"[{elapsed:5.1f}s] Right: {right:.2f}")
 
-            time.sleep(0.016)  # ~60 FPS
+            time.sleep(0.016)
 
     return 0
 

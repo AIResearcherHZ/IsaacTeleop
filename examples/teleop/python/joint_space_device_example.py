@@ -1,34 +1,6 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: Apache-2.0
-
-"""Joint-space device example: SO-101 leader arm -> Isaac Lab action.
-
-This CLI is both an **API reference** and an **end-to-end test** for the generic joint-space
-device path on the Isaac Teleop side:
-
-    JointStateOutput schema  ->  JointStateSource  ->  JointStateRetargeter  ->  TensorReorderer
-                                                                                       |
-                                                                              OutputCombiner("action")
-
-It consumes joint state streamed by the real ``so101_leader`` plugin over the OpenXR tensor
-transport via a ``TeleopSession`` (the ``JointStateSource`` auto-discovers and polls the
-``JointStateTracker``). By default ``CloudXRLauncher`` starts the CloudXR runtime and WSS
-proxy in-process; pass ``--no-launch-cloudxr-runtime`` if you already sourced
-``~/.cloudxr/run/cloudxr.env``. Use ``--launch-plugin`` to spawn the synthetic plugin
-process automatically; otherwise start ``so101_leader`` (or any device pushing the same
-``collection_id``) separately.
-
-Two modes:
-
-* ``--mode joint`` -> 6-D joint mirror ``[shoulder_pan, ..., gripper]`` (no extra deps).
-* ``--mode ee``   -> 8-D ``[pos_xyz, quat_xyzw, gripper]`` via URDF forward kinematics
-                     (needs ``pinocchio`` and ``--urdf`` pointing at ``so101_new_calib.urdf``).
-
-Examples::
-
-    python joint_space_device_example.py --launch-plugin --mode joint --frames 8
-    python joint_space_device_example.py --launch-plugin --mode ee --urdf /path/to/so101_new_calib.urdf
-"""
+# 关节空间设备示例:接收 SO-101 主臂(leader)通过 OpenXR 流过来的关节角,重定向成 Isaac Lab 动作。
+# 测试:先启动 CloudXR 运行时并在设备端跑 so101_leader 插件推送关节数据,
+# 再 python joint_space_device_example.py,终端打印动作向量。
 
 from __future__ import annotations
 
@@ -39,7 +11,6 @@ from pathlib import Path
 
 import numpy as np
 
-from cloudxr_compat import CloudXRLauncher
 from isaacteleop.retargeting_engine.deviceio_source_nodes import JointStateSource
 from isaacteleop.retargeting_engine.interface import OutputCombiner
 from isaacteleop.retargeters import (
@@ -48,7 +19,6 @@ from isaacteleop.retargeters import (
     TensorReorderer,
 )
 
-# Canonical SO-101 DOF names (match Simulation/SO101/so101_new_calib.urdf and the schema).
 SO101_JOINTS = [
     "shoulder_pan",
     "shoulder_lift",
@@ -69,9 +39,6 @@ _DEFAULT_PLUGIN_BIN = (
 def build_pipeline(
     mode: str, source: JointStateSource, urdf_path: str | None, ee_link: str
 ):
-    """Build the action pipeline from the live ``JointStateSource`` leaf.
-
-    Returns ``(combiner, action_labels)``."""
     if mode == "joint":
         retargeter = JointStateRetargeter(
             name="leader",
@@ -128,7 +95,6 @@ def build_pipeline(
 def run_live(
     mode: str, num_frames: int, urdf_path: str | None, ee_link: str, timeout_s: float
 ) -> None:
-    """Consume the live so101_leader plugin stream through a TeleopSession over OpenXR."""
     from isaacteleop.teleop_session_manager import TeleopSession, TeleopSessionConfig
 
     source = JointStateSource(
@@ -167,9 +133,8 @@ def run_live(
     if len(actions) < num_frames:
         raise SystemExit(
             f"FAILED: only {len(actions)}/{num_frames} action(s) received from the live plugin "
-            f"within {timeout_s:.0f}s (is the so101_leader plugin pushing?)"
+            f"within {timeout_s:.0f}s (is the so101_leader plugin pushing? is cloudxr.env sourced?)"
         )
-    # A single received frame can't be "stale" -- only flag multi-frame runs that never change.
     varied = len(actions) <= 1 or any(
         not np.allclose(actions[i], actions[0], atol=1e-4)
         for i in range(1, len(actions))
@@ -184,7 +149,7 @@ def run_live(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description="SO-101 leader arm joint-space teleop example")
     parser.add_argument("--mode", choices=["joint", "ee"], default="joint")
     parser.add_argument("--frames", type=int, default=5)
     parser.add_argument(
@@ -211,7 +176,6 @@ def main() -> None:
         default=20.0,
         help="Seconds to wait for plugin frames",
     )
-    CloudXRLauncher.add_launcher_arguments(parser)
     args = parser.parse_args()
 
     plugin_proc = None
@@ -221,12 +185,10 @@ def main() -> None:
                 f"plugin binary not found: {args.plugin_bin} (build it first)"
             )
         print(f"launching plugin: {args.plugin_bin}")
-        # Empty device_path -> synthetic backend; collection id must match the source.
         plugin_proc = subprocess.Popen([args.plugin_bin, "", _COLLECTION_ID])
-        time.sleep(1.5)  # let it create its OpenXR session and start pushing
+        time.sleep(1.5)
     try:
-        with CloudXRLauncher.launch_context(args):
-            run_live(args.mode, args.frames, args.urdf, args.ee_link, args.timeout)
+        run_live(args.mode, args.frames, args.urdf, args.ee_link, args.timeout)
     finally:
         if plugin_proc is not None:
             plugin_proc.terminate()

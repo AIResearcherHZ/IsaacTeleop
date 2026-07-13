@@ -1,20 +1,12 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: Apache-2.0
+# 移动控制重定向示例:把 VR 手柄摇杆输入重定向成机器人底盘的移动指令(前进/转向)。
+# 测试:先启动 CloudXR 运行时(python -m isaacteleop.cloudxr --accept-eula),
+# 再 python locomotion_retargeting_example.py,推手柄摇杆看终端打印的底盘速度指令。
 
-"""
-Locomotion Retargeting Example
-
-Demonstrates using LocomotionRootCmdRetargeter to generate robot base commands
-from VR controller inputs.
-"""
-
-import argparse
 import sys
 import time
 from pathlib import Path
 import isaacteleop.deviceio as deviceio
 
-from cloudxr_compat import CloudXRLauncher
 from isaacteleop.retargeters import (
     LocomotionRootCmdRetargeter,
     LocomotionRootCmdRetargeterConfig,
@@ -33,10 +25,6 @@ PLUGIN_ROOT_ID = "synthetic_hands"
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    CloudXRLauncher.add_launcher_arguments(parser)
-    args = parser.parse_args()
-
     print("\n" + "=" * 80)
     print("  Locomotion Retargeting Example")
     print("=" * 80)
@@ -46,22 +34,16 @@ def main():
     print("  Right Stick Y   : Hip Height Adjustment")
     print("=" * 80 + "\n")
 
-    # ==================================================================
-    # Setup: Create standard inputs (trackers + sources)
-    # ==================================================================
 
     controller_tracker = deviceio.ControllerTracker()
     trackers = [controller_tracker]
     sources = create_standard_inputs(trackers)
     controllers = sources["controllers"]
 
-    # ==================================================================
-    # Build Retargeting Pipeline
-    # ==================================================================
 
     config = LocomotionRootCmdRetargeterConfig(
         initial_hip_height=0.72,
-        movement_scale=1.0,  # Scale up for visibility
+        movement_scale=1.0,
         rotation_scale=0.5,
     )
 
@@ -74,9 +56,6 @@ def main():
         }
     )
 
-    # ==================================================================
-    # Configure Plugins (optional)
-    # ==================================================================
 
     plugins = []
     if PLUGIN_ROOT_DIR.exists():
@@ -88,40 +67,30 @@ def main():
             )
         )
 
-    # ==================================================================
-    # Create and run TeleopSession
-    # ==================================================================
 
     session_config = TeleopSessionConfig(
         app_name="LocomotionExample",
-        trackers=[],  # Empty list if using new sources via create_standard_inputs
+        trackers=[],
         pipeline=pipeline,
         plugins=plugins,
     )
 
-    with (
-        CloudXRLauncher.launch_context(args),
-        TeleopSession(session_config) as session,
-    ):
-        # No need to inject session anymore
+    with TeleopSession(session_config) as session:
 
         start_time = time.time()
 
         while time.time() - start_time < 30.0:
-            # Run one iteration
             result = session.step()
 
-            # Get root command: [vel_x, vel_y, rot_vel_z, hip_height]
             cmd = result["root_command"][0]
 
-            # Print status every 0.2 seconds
             if session.frame_count % 12 == 0:
                 elapsed = session.get_elapsed_time()
                 print(
                     f"[{elapsed:5.1f}s] Vel: ({cmd[0]:5.2f}, {cmd[1]:5.2f})  Rot: {cmd[2]:5.2f}  Height: {cmd[3]:.3f}"
                 )
 
-            time.sleep(0.016)  # ~60 FPS
+            time.sleep(0.016)
 
         print("\nTime limit reached.")
 

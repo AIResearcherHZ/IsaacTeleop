@@ -1,19 +1,11 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: Apache-2.0
+# SE3 末端位姿重定向示例:把手部追踪数据转成机械臂末端执行器的位姿(演示绝对式和相对式两种)。
+# 测试:先启动 CloudXR 运行时(python -m isaacteleop.cloudxr --accept-eula),
+# 再 python se3_retargeting_example.py,移动手看终端打印的末端位姿。
 
-"""
-SE3 Retargeting Example
-
-Demonstrates using Se3AbsRetargeter and Se3RelRetargeter to generate end-effector
-poses from hand tracking data.
-"""
-
-import argparse
 import sys
 import time
 import numpy as np
 
-from cloudxr_compat import CloudXRLauncher
 from isaacteleop.retargeting_engine.deviceio_source_nodes import (
     HandsSource,
     ControllersSource,
@@ -58,21 +50,19 @@ def run_abs_example(use_controller=False):
 
     session_config = TeleopSessionConfig(
         app_name="Se3AbsExample",
-        trackers=[],  # Auto-discovered
+        trackers=[],
         pipeline=pipeline,
     )
 
     with TeleopSession(session_config) as session:
-        # No session injection needed
 
         start_time = time.time()
         while time.time() - start_time < 20.0:
             result = session.step()
 
-            # Output: [x, y, z, qx, qy, qz, qw]
             pose = result["ee_pose"][0]
             pos = pose[:3]
-            rot = pose[3:]  # x,y,z,w
+            rot = pose[3:]
 
             if session.frame_count % 30 == 0:
                 elapsed = session.get_elapsed_time()
@@ -114,25 +104,22 @@ def run_rel_example(use_controller=False):
 
     session_config = TeleopSessionConfig(
         app_name="Se3RelExample",
-        trackers=[],  # Auto-discovered
+        trackers=[],
         pipeline=pipeline,
     )
 
     with TeleopSession(session_config) as session:
-        # No session injection needed
 
         start_time = time.time()
         while time.time() - start_time < 20.0:
             result = session.step()
 
-            # Output: [dx, dy, dz, drx, dry, drz]
             delta = result["ee_delta"][0]
             dpos = delta[:3]
             drot = delta[3:]
 
             if session.frame_count % 30 == 0:
                 elapsed = session.get_elapsed_time()
-                # Calculate magnitude for easier reading
                 vel_mag = np.linalg.norm(dpos)
                 rot_mag = np.linalg.norm(drot)
                 print(
@@ -143,32 +130,27 @@ def run_rel_example(use_controller=False):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    CloudXRLauncher.add_launcher_arguments(parser)
-    args = parser.parse_args()
+    print("=" * 80)
+    print("  SE3 Retargeting Examples")
+    print("=" * 80)
+    print("1. Absolute Positioning (Hand -> Pose)")
+    print("2. Absolute Positioning (Controller -> Pose)")
+    print("3. Relative Positioning (Hand Delta -> Delta)")
+    print("4. Relative Positioning (Controller Delta -> Delta)")
 
-    with CloudXRLauncher.launch_context(args):
-        print("=" * 80)
-        print("  SE3 Retargeting Examples")
-        print("=" * 80)
-        print("1. Absolute Positioning (Hand -> Pose)")
-        print("2. Absolute Positioning (Controller -> Pose)")
-        print("3. Relative Positioning (Hand Delta -> Delta)")
-        print("4. Relative Positioning (Controller Delta -> Delta)")
+    choice = input("\nEnter choice (1-4): ").strip()
 
-        choice = input("\nEnter choice (1-4): ").strip()
-
-        if choice == "1":
-            run_abs_example(use_controller=False)
-        elif choice == "2":
-            run_abs_example(use_controller=True)
-        elif choice == "3":
-            run_rel_example(use_controller=False)
-        elif choice == "4":
-            run_rel_example(use_controller=True)
-        else:
-            print("Invalid choice")
-            return 1
+    if choice == "1":
+        run_abs_example(use_controller=False)
+    elif choice == "2":
+        run_abs_example(use_controller=True)
+    elif choice == "3":
+        run_rel_example(use_controller=False)
+    elif choice == "4":
+        run_rel_example(use_controller=True)
+    else:
+        print("Invalid choice")
+        return 1
     return 0
 
 

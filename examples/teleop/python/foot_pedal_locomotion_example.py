@@ -1,21 +1,11 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: Apache-2.0
+# 脚踏板移动控制示例:用三轴脚踏板(左/右踏板+方向舵)生成机器人底盘的移动指令。
+# 测试:先启动 CloudXR 运行时(python -m isaacteleop.cloudxr --accept-eula),
+# 并运行 foot_pedal_reader/pedal_pusher 推送踏板数据,再 python foot_pedal_locomotion_example.py 看终端输出。
 
-"""
-Foot Pedal Locomotion Example.
-
-Demonstrates using FootPedalRootCmdRetargeter to generate robot base commands
-from a 3-axis foot pedal (left/right pedals + rudder). Requires pedal data to
-be pushed to OpenXR (e.g. run foot_pedal_reader or pedal_pusher with the same
-collection_id as Generic3AxisPedalTracker).
-"""
-
-import argparse
 import sys
 import time
 from pathlib import Path
 
-from cloudxr_compat import CloudXRLauncher
 from isaacteleop.retargeters import (
     FootPedalRootCmdRetargeter,
     FootPedalRootCmdRetargeterConfig,
@@ -34,10 +24,6 @@ PLUGIN_ROOT_ID = "synthetic_hands"
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    CloudXRLauncher.add_launcher_arguments(parser)
-    args = parser.parse_args()
-
     print("\n" + "=" * 80)
     print("  Foot Pedal Locomotion Example")
     print("=" * 80)
@@ -49,14 +35,8 @@ def main():
     print("Note: Run foot_pedal_reader or pedal_pusher so pedal data is available.")
     print("=" * 80 + "\n")
 
-    # ==================================================================
-    # Setup: Create foot pedal source
-    # ==================================================================
     pedals_source = Generic3AxisPedalSource(name="pedals")
 
-    # ==================================================================
-    # Build Retargeting Pipeline
-    # ==================================================================
 
     config = FootPedalRootCmdRetargeterConfig(
         mode="horizontal",
@@ -70,9 +50,6 @@ def main():
         }
     )
 
-    # ==================================================================
-    # Configure Plugins (optional)
-    # ==================================================================
 
     plugins = []
     if PLUGIN_ROOT_DIR.exists():
@@ -84,9 +61,6 @@ def main():
             )
         )
 
-    # ==================================================================
-    # Create and run TeleopSession
-    # ==================================================================
 
     session_config = TeleopSessionConfig(
         app_name="FootPedalLocomotionExample",
@@ -95,27 +69,25 @@ def main():
         plugins=plugins,
     )
 
-    with CloudXRLauncher.launch_context(args):
-        with TeleopSession(session_config) as session:
-            start_time = time.time()
+    with TeleopSession(session_config) as session:
+        start_time = time.time()
 
-            while time.time() - start_time < 30.0:
-                result = session.step()
+        while time.time() - start_time < 30.0:
+            result = session.step()
 
-                # Get root command: [vel_x, vel_y, rot_vel_z, hip_height]
-                cmd = result["root_command"][0]
+            cmd = result["root_command"][0]
 
-                elapsed = session.get_elapsed_time()
-                print(
-                    f"[{elapsed:5.1f}s] Vel: ({cmd[0]:5.2f}, {cmd[1]:5.2f})  "
-                    f"Rot: {cmd[2]:5.2f}  Height: {cmd[3]:.3f}",
-                    end="\r",
-                    flush=True,
-                )
+            elapsed = session.get_elapsed_time()
+            print(
+                f"[{elapsed:5.1f}s] Vel: ({cmd[0]:5.2f}, {cmd[1]:5.2f})  "
+                f"Rot: {cmd[2]:5.2f}  Height: {cmd[3]:.3f}",
+                end="\r",
+                flush=True,
+            )
 
-                time.sleep(0.01)  # ~100 FPS
+            time.sleep(0.01)
 
-            print("\nTime limit reached.")
+        print("\nTime limit reached.")
 
     return 0
 

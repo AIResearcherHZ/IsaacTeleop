@@ -1,21 +1,13 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: Apache-2.0
+# 完整夹爪重定向示例:手动搭建重定向图,把手部追踪同时接到 SE3(末端位姿)和夹爪重定向器,
+# 输出合并成「位姿+夹爪」的统一动作向量。
+# 测试:先启动 CloudXR 运行时(python -m isaacteleop.cloudxr --accept-eula),
+# 再 python gripper_retargeting_example.py,移动手并捏合,终端打印动作向量。
 
-"""
-Complete Gripper Retargeting Example
-
-Demonstrates constructing a custom retargeting graph for gripper-based robots.
-This example manually connects Controller and Hand sources to Gripper and SE3 retargeters,
-combining their outputs into a unified action vector (Pose + Gripper) executed via TeleopSession.
-"""
-
-import argparse
 import sys
 import time
 from pathlib import Path
 
 import numpy as np
-from cloudxr_compat import CloudXRLauncher
 from isaacteleop.retargeting_engine.deviceio_source_nodes import (
     ControllersSource,
     HandsSource,
@@ -28,7 +20,6 @@ from isaacteleop.retargeters import (
 )
 from isaacteleop.retargeting_engine.interface import OutputCombiner
 
-# Import TeleopSession to handle the loop correctly with new sources
 from isaacteleop.teleop_session_manager import (
     TeleopSession,
     TeleopSessionConfig,
@@ -42,15 +33,9 @@ PLUGIN_ROOT_ID = "synthetic_hands"
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    CloudXRLauncher.add_launcher_arguments(parser)
-    args = parser.parse_args()
-
-    # Create controllers source (tracker is internal)
     controllers = ControllersSource(name="controllers")
     hands = HandsSource(name="hands")
 
-    # 1. Gripper Retargeters (Left & Right)
     gripper_left = GripperRetargeter(
         GripperRetargeterConfig(hand_side="left"), name="gripper_left"
     )
@@ -71,7 +56,6 @@ def main():
         }
     )
 
-    # 2. SE3 Pose Retargeter (Left)
     se3_left = Se3AbsRetargeter(
         Se3RetargeterConfig(input_device=ControllersSource.LEFT), name="se3_left"
     )
@@ -79,7 +63,6 @@ def main():
         {ControllersSource.LEFT: controllers.output(ControllersSource.LEFT)}
     )
 
-    # 3. SE3 Pose Retargeter (Right)
     se3_right = Se3AbsRetargeter(
         Se3RetargeterConfig(input_device=ControllersSource.RIGHT), name="se3_right"
     )
@@ -87,7 +70,6 @@ def main():
         {ControllersSource.RIGHT: controllers.output(ControllersSource.RIGHT)}
     )
 
-    # 4. Combine outputs into a single pipeline
     pipeline = OutputCombiner(
         {
             "gripper_left": connected_gripper_left.output("gripper_command"),
@@ -97,7 +79,6 @@ def main():
         }
     )
 
-    # Configure Plugins
     plugins = []
     if PLUGIN_ROOT_DIR.exists():
         plugins.append(
@@ -108,45 +89,37 @@ def main():
             )
         )
 
-    # Create TeleopSessionConfig
     config = TeleopSessionConfig(
         app_name="GripperRetargetingExample",
-        trackers=[],  # Auto-discovered
+        trackers=[],
         pipeline=pipeline,
         plugins=plugins,
     )
 
-    # Use TeleopSession to manage the loop and data injection
-    with CloudXRLauncher.launch_context(args), TeleopSession(config) as session:
+    with TeleopSession(config) as session:
         run_loop(session)
 
     return 0
 
 
 def run_loop(session):
-    """Run the control loop using TeleopSession."""
     start_time = time.time()
 
     print("Starting gripper retargeting (20 seconds)...")
     print("=" * 60)
 
     while time.time() - start_time < 20.0:
-        # Execute retargeting graph via session
         result = session.step()
 
-        # Access output values
 
-        # Left Hand: Combine Pose (7) + Gripper (1) -> Action (8)
         left_gripper = result["gripper_left"][0]
         left_pose = result["pose_left"][0]
         left_action = np.concatenate([left_pose, [left_gripper]])
 
-        # Right Hand: Combine Pose (7) + Gripper (1) -> Action (8)
         right_gripper = result["gripper_right"][0]
         right_pose = result["pose_right"][0]
         right_action = np.concatenate([right_pose, [right_gripper]])
 
-        # Print every 0.5 seconds
         if session.frame_count % 30 == 0:
             elapsed = session.get_elapsed_time()
             print(
@@ -156,7 +129,7 @@ def run_loop(session):
                 f"         Right Action: {right_action[:3]}... G:{right_action[7]:.2f}"
             )
 
-        time.sleep(0.016)  # ~60 FPS
+        time.sleep(0.016)
 
     print("=" * 60)
     print(f"Completed {session.frame_count} frames in {time.time() - start_time:.1f}s")

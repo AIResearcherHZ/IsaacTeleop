@@ -1,19 +1,11 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: Apache-2.0
+# IsaacLab 夹爪示例:用手部追踪的拇指-食指捏合距离控制夹爪开合(从 IsaacLab 移植)。
+# 测试:先启动 CloudXR 运行时(python -m isaacteleop.cloudxr --accept-eula),
+# 再 python isaac_lab_gripper_example.py,捏合/张开拇指食指看终端打印。
 
-"""
-IsaacLab Gripper Retargeting Example
-
-Demonstrates using the Pinch-based GripperRetargeter (ported from IsaacLab).
-Uses hand tracking (thumb-index distance) to control gripper state.
-"""
-
-import argparse
 import sys
 import time
 import isaacteleop.deviceio as deviceio
 
-from cloudxr_compat import CloudXRLauncher
 from isaacteleop.retargeters import (
     GripperRetargeter,
     GripperRetargeterConfig,
@@ -26,10 +18,6 @@ from isaacteleop.teleop_session_manager import (
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    CloudXRLauncher.add_launcher_arguments(parser)
-    args = parser.parse_args()
-
     print("\n" + "=" * 80)
     print("  Pinch Gripper Retargeting (Right Hand)")
     print("=" * 80)
@@ -38,9 +26,6 @@ def main():
     print("  Open Fingers        : Open Gripper")
     print("=" * 80 + "\n")
 
-    # ==================================================================
-    # Setup: Create standard inputs (trackers + sources)
-    # ==================================================================
 
     hand_tracker = deviceio.HandTracker()
     controller_tracker = deviceio.ControllerTracker()
@@ -49,14 +34,11 @@ def main():
     hands = sources["hands"]
     controllers = sources["controllers"]
 
-    # ==================================================================
-    # Build Retargeting Pipeline
-    # ==================================================================
 
     config = GripperRetargeterConfig(
         hand_side="right",
-        gripper_close_meters=0.03,  # 3cm
-        gripper_open_meters=0.05,  # 5cm (hysteresis)
+        gripper_close_meters=0.03,
+        gripper_open_meters=0.05,
     )
 
     gripper = GripperRetargeter(config, name="gripper")
@@ -68,37 +50,30 @@ def main():
         }
     )
 
-    # ==================================================================
-    # Create and run TeleopSession
-    # ==================================================================
 
     session_config = TeleopSessionConfig(
         app_name="IsaacLabGripperExample",
-        trackers=[],  # Empty list if using new sources
+        trackers=[],
         pipeline=pipeline,
     )
 
-    with CloudXRLauncher.launch_context(args):
-        with TeleopSession(session_config) as session:
-            # No session injection needed
+    with TeleopSession(session_config) as session:
 
-            start_time = time.time()
+        start_time = time.time()
 
-            while time.time() - start_time < 30.0:
-                result = session.step()
+        while time.time() - start_time < 30.0:
+            result = session.step()
 
-                # Output: -1.0 (closed) or 1.0 (open)
-                cmd = result["gripper_command"][0]
-                state = "CLOSED" if cmd < 0 else "OPEN"
+            cmd = result["gripper_command"][0]
+            state = "CLOSED" if cmd < 0 else "OPEN"
 
-                # Print status every 0.2 seconds
-                if session.frame_count % 12 == 0:
-                    elapsed = session.get_elapsed_time()
-                    print(f"[{elapsed:5.1f}s] Gripper Command: {cmd:.1f} ({state})")
+            if session.frame_count % 12 == 0:
+                elapsed = session.get_elapsed_time()
+                print(f"[{elapsed:5.1f}s] Gripper Command: {cmd:.1f} ({state})")
 
-                time.sleep(0.016)
+            time.sleep(0.016)
 
-            print("\nTime limit reached.")
+        print("\nTime limit reached.")
 
     return 0
 

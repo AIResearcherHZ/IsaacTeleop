@@ -1,11 +1,7 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: Apache-2.0
-
-"""
-Dex BiManual Retargeting Example
-
-Demonstrates using DexBiManualRetargeter to control two hands simultaneously.
-"""
+# 双手灵巧手重定向示例:把左右手的手部追踪数据同时重定向成机器人双手的关节角度。
+# 测试:先另开终端跑 python -m isaacteleop.cloudxr --accept-eula 启动 CloudXR 运行时,
+# 再运行 python dex_bimanual_example.py,戴上 VR 头显连接后终端打印双手关节值,
+# 浏览器打开 http://localhost:8090(--viz-port 可改)查看实时骨骼与关节可视化。
 
 import sys
 import time
@@ -14,7 +10,6 @@ import contextlib
 from types import SimpleNamespace
 from pathlib import Path
 
-from cloudxr_compat import CloudXRLauncher
 from isaacteleop.retargeting_engine.deviceio_source_nodes import HandsSource
 from isaacteleop.retargeters import (
     DexHandRetargeter,
@@ -47,7 +42,6 @@ def main():
     print("This example assumes a robot with both left and right hands.")
     print("=" * 80 + "\n")
 
-    # Parse command line arguments
     parser = argparse.ArgumentParser(description="Dex BiManual Retargeting Example")
     parser.add_argument("--left-urdf", type=str, help="Path to left hand URDF")
     parser.add_argument("--right-urdf", type=str, help="Path to right hand URDF")
@@ -72,18 +66,11 @@ def main():
         default=8090,
         help="Port for the live debug visualization web page",
     )
-    CloudXRLauncher.add_launcher_arguments(parser)
     args = parser.parse_args()
 
-    # Check for config files
-    # Note: These paths are placeholders. In a real scenario, you'd point to your robot's config.
-    # We'll use the example configs from dex_hand_retargeting_example.py logic if they existed,
-    # but since this is an example, we'll mock the paths or expect them relative to this script.
 
-    # We'll assume the user has set up the configs similar to the single hand example
     config_dir = Path(__file__).parent / "config" / "dex_retargeting"
 
-    # Determine paths based on args or defaults
     left_yaml = (
         Path(args.left_config)
         if args.left_config
@@ -103,19 +90,12 @@ def main():
         else config_dir / "right_robot_hand.urdf"
     )
 
-    # Check if files exist (soft check)
     if not left_yaml.exists():
         print(f"Warning: Config file {left_yaml} not found. Example may fail.")
 
-    # ==================================================================
-    # Build Retargeting Pipeline
-    # ==================================================================
 
-    # Create source (tracker is internal)
     hands = HandsSource(name="hands")
 
-    # Define parameter config paths for persistence
-    # Use provided args or default to /tmp/dex_bimanual_example_{side}_params.json
     left_param_path = (
         args.left_params
         if args.left_params
@@ -131,7 +111,6 @@ def main():
         f"Parameter persistence enabled. Configs will be saved to:\n  - {left_param_path}\n  - {right_param_path}"
     )
 
-    # Left Config
     left_cfg = DexHandRetargeterConfig(
         hand_retargeting_config=str(left_yaml),
         hand_urdf=str(left_urdf_path),
@@ -140,7 +119,6 @@ def main():
         parameter_config_path=left_param_path,
     )
 
-    # Right Config
     right_cfg = DexHandRetargeterConfig(
         hand_retargeting_config=str(right_yaml),
         hand_urdf=str(right_urdf_path),
@@ -149,11 +127,9 @@ def main():
         parameter_config_path=right_param_path,
     )
 
-    # Instantiate separate retargeters
     left_retargeter = DexHandRetargeter(left_cfg, name="left_hand")
     right_retargeter = DexHandRetargeter(right_cfg, name="right_hand")
 
-    # Connect them
     connected_left = left_retargeter.connect(
         {HandsSource.LEFT: hands.output(HandsSource.LEFT)}
     )
@@ -161,7 +137,6 @@ def main():
         {HandsSource.RIGHT: hands.output(HandsSource.RIGHT)}
     )
 
-    # Combine outputs
     pipeline = OutputCombiner(
         {
             "left_hand_joints": connected_left.output("hand_joints"),
@@ -171,81 +146,65 @@ def main():
         }
     )
 
-    # ==================================================================
-    # Create and run TeleopSession
-    # ==================================================================
 
-    with CloudXRLauncher.launch_context(args):
-        session_config = TeleopSessionConfig(
-            app_name="DexBiManualExample",
-            trackers=[],  # Auto-discovered from pipeline
-            pipeline=pipeline,
+    session_config = TeleopSessionConfig(
+        app_name="DexBiManualExample",
+        trackers=[],
+        pipeline=pipeline,
+    )
+
+    retargeters_to_tune = [left_retargeter, right_retargeter]
+
+    if args.enable_tuning:
+        print("Opening Retargeting UI...")
+        ui_context = MultiRetargeterTuningUIImGui(
+            retargeters_to_tune, title="Hand Retargeting Tuning"
         )
+    else:
+        ui_context = contextlib.nullcontext(SimpleNamespace(is_running=lambda: True))
 
-        # Access the internal retargeters for tuning
-        retargeters_to_tune = [left_retargeter, right_retargeter]
+    with DebugVizServer(port=args.viz_port) as viz, ui_context as ui:
+        with TeleopSession(session_config) as session:
+            start_time = time.time()
 
-        # Open the UI using the context manager
-        if args.enable_tuning:
-            print("Opening Retargeting UI...")
-            ui_context = MultiRetargeterTuningUIImGui(
-                retargeters_to_tune, title="Hand Retargeting Tuning"
-            )
-        else:
-            ui_context = contextlib.nullcontext(
-                SimpleNamespace(is_running=lambda: True)
-            )
+            while time.time() - start_time < 360.0 and ui.is_running():
+                result = session.step()
 
-        with DebugVizServer(port=args.viz_port) as viz, ui_context as ui:
-            with TeleopSession(session_config) as session:
-                start_time = time.time()
+                left_vals = list(result["left_hand_joints"])
+                right_vals = list(result["right_hand_joints"])
 
-                while time.time() - start_time < 360.0 and ui.is_running():
-                    result = session.step()
+                viz.publish(
+                    session.frame_count,
+                    session.get_elapsed_time(),
+                    left_retargeter._hand_joint_names,
+                    right_retargeter._hand_joint_names,
+                    left_vals,
+                    right_vals,
+                    extract_hand_skeleton(result["left_hand_raw"]),
+                    extract_hand_skeleton(result["right_hand_raw"]),
+                )
 
-                    left_vals = list(result["left_hand_joints"])
-                    right_vals = list(result["right_hand_joints"])
-
-                    viz.publish(
-                        session.frame_count,
-                        session.get_elapsed_time(),
-                        left_retargeter._hand_joint_names,
-                        right_retargeter._hand_joint_names,
-                        left_vals,
-                        right_vals,
-                        extract_hand_skeleton(result["left_hand_raw"]),
-                        extract_hand_skeleton(result["right_hand_raw"]),
-                    )
-
-                    if session.frame_count % 30 == 0:
-                        elapsed = session.get_elapsed_time()
-                        left_names = left_retargeter._hand_joint_names
-                        right_names = right_retargeter._hand_joint_names
-                        name_w = max(
-                            len(n) for n in left_names + right_names
+                if session.frame_count % 30 == 0:
+                    elapsed = session.get_elapsed_time()
+                    left_names = left_retargeter._hand_joint_names
+                    right_names = right_retargeter._hand_joint_names
+                    name_w = max(len(n) for n in left_names + right_names)
+                    print(f"\n[{elapsed:6.1f}s] joint angles (rad)")
+                    print(f"  {'joint':<{name_w}}  {'L':>8}  {'R':>8}")
+                    print(f"  {'-' * name_w}  {'-' * 8}  {'-' * 8}")
+                    for i in range(max(len(left_vals), len(right_vals))):
+                        name = (
+                            left_names[i] if i < len(left_names) else right_names[i]
                         )
-                        print(f"\n[{elapsed:6.1f}s] joint angles (rad)")
-                        print(f"  {'joint':<{name_w}}  {'L':>8}  {'R':>8}")
-                        print(f"  {'-' * name_w}  {'-' * 8}  {'-' * 8}")
-                        for i in range(max(len(left_vals), len(right_vals))):
-                            name = (
-                                left_names[i]
-                                if i < len(left_names)
-                                else right_names[i]
-                            )
-                            l_str = (
-                                f"{left_vals[i]:8.3f}"
-                                if i < len(left_vals)
-                                else " " * 8
-                            )
-                            r_str = (
-                                f"{right_vals[i]:8.3f}"
-                                if i < len(right_vals)
-                                else " " * 8
-                            )
-                            print(f"  {name:<{name_w}}  {l_str}  {r_str}")
+                        l_str = (
+                            f"{left_vals[i]:8.3f}" if i < len(left_vals) else " " * 8
+                        )
+                        r_str = (
+                            f"{right_vals[i]:8.3f}" if i < len(right_vals) else " " * 8
+                        )
+                        print(f"  {name:<{name_w}}  {l_str}  {r_str}")
 
-                    time.sleep(0.016)
+                time.sleep(0.016)
 
     return 0
 
