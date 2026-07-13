@@ -39,7 +39,7 @@ from pathlib import Path
 
 import numpy as np
 
-from isaacteleop.cloudxr import CloudXRLauncher
+from cloudxr_compat import CloudXRLauncher
 from isaacteleop.retargeting_engine.deviceio_source_nodes import JointStateSource
 from isaacteleop.retargeting_engine.interface import OutputCombiner
 from isaacteleop.retargeters import (

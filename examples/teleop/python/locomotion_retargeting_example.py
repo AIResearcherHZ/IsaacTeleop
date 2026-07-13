@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 import isaacteleop.deviceio as deviceio
 
-from isaacteleop.cloudxr import CloudXRLauncher
+from cloudxr_compat import CloudXRLauncher
 from isaacteleop.retargeters import (
     LocomotionRootCmdRetargeter,
     LocomotionRootCmdRetargeterConfig,

@@ -16,7 +16,7 @@ import sys
 import time
 from pathlib import Path
 
-from isaacteleop.cloudxr import CloudXRLauncher
+from cloudxr_compat import CloudXRLauncher
 from isaacteleop.retargeting_engine.deviceio_source_nodes import ControllersSource
 from isaacteleop.retargeters import (
     TriHandMotionControllerRetargeter,

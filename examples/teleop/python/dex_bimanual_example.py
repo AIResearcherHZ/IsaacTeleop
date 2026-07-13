@@ -14,7 +14,7 @@ import contextlib
 from types import SimpleNamespace
 from pathlib import Path
 
-from isaacteleop.cloudxr import CloudXRLauncher
+from cloudxr_compat import CloudXRLauncher
 from isaacteleop.retargeting_engine.deviceio_source_nodes import HandsSource
 from isaacteleop.retargeters import (
     DexHandRetargeter,
@@ -23,6 +23,20 @@ from isaacteleop.retargeters import (
 from isaacteleop.retargeting_engine.interface import OutputCombiner
 from isaacteleop.teleop_session_manager import TeleopSession, TeleopSessionConfig
 from isaacteleop.retargeting_engine_ui import MultiRetargeterTuningUIImGui
+
+import numpy as np
+from isaacteleop.retargeting_engine.tensor_types import HandInputIndex
+
+from debug_viz_server import DebugVizServer
+
+
+def extract_hand_skeleton(group):
+    if group.is_none:
+        return None
+    return {
+        "pos": np.from_dlpack(group[HandInputIndex.JOINT_POSITIONS]).tolist(),
+        "valid": np.from_dlpack(group[HandInputIndex.JOINT_VALID]).tolist(),
+    }
 
 
 def main():
@@ -51,6 +65,12 @@ def main():
     )
     parser.add_argument(
         "--enable-tuning", action="store_true", help="Enable retargeting tuning UI"
+    )
+    parser.add_argument(
+        "--viz-port",
+        type=int,
+        default=8090,
+        help="Port for the live debug visualization web page",
     )
     CloudXRLauncher.add_launcher_arguments(parser)
     args = parser.parse_args()
@@ -146,6 +166,8 @@ def main():
         {
             "left_hand_joints": connected_left.output("hand_joints"),
             "right_hand_joints": connected_right.output("hand_joints"),
+            "left_hand_raw": hands.output(HandsSource.LEFT),
+            "right_hand_raw": hands.output(HandsSource.RIGHT),
         }
     )
 
@@ -174,25 +196,54 @@ def main():
                 SimpleNamespace(is_running=lambda: True)
             )
 
-        with ui_context as ui:
+        with DebugVizServer(port=args.viz_port) as viz, ui_context as ui:
             with TeleopSession(session_config) as session:
                 start_time = time.time()
 
                 while time.time() - start_time < 360.0 and ui.is_running():
                     result = session.step()
 
-                    # Output: Combined joint angles
-                    # result["left_hand_joints"] and result["right_hand_joints"] are TensorGroups
                     left_vals = list(result["left_hand_joints"])
                     right_vals = list(result["right_hand_joints"])
 
+                    viz.publish(
+                        session.frame_count,
+                        session.get_elapsed_time(),
+                        left_retargeter._hand_joint_names,
+                        right_retargeter._hand_joint_names,
+                        left_vals,
+                        right_vals,
+                        extract_hand_skeleton(result["left_hand_raw"]),
+                        extract_hand_skeleton(result["right_hand_raw"]),
+                    )
+
                     if session.frame_count % 30 == 0:
                         elapsed = session.get_elapsed_time()
-                        # Print first few joints from left and right parts
-                        l_print = left_vals[: min(3, len(left_vals))]
-                        r_print = right_vals[: min(3, len(right_vals))]
-
-                        print(f"[{elapsed:5.1f}s] L: {l_print} ... R: {r_print} ...")
+                        left_names = left_retargeter._hand_joint_names
+                        right_names = right_retargeter._hand_joint_names
+                        name_w = max(
+                            len(n) for n in left_names + right_names
+                        )
+                        print(f"\n[{elapsed:6.1f}s] joint angles (rad)")
+                        print(f"  {'joint':<{name_w}}  {'L':>8}  {'R':>8}")
+                        print(f"  {'-' * name_w}  {'-' * 8}  {'-' * 8}")
+                        for i in range(max(len(left_vals), len(right_vals))):
+                            name = (
+                                left_names[i]
+                                if i < len(left_names)
+                                else right_names[i]
+                            )
+                            l_str = (
+                                f"{left_vals[i]:8.3f}"
+                                if i < len(left_vals)
+                                else " " * 8
+                            )
+                            r_str = (
+                                f"{right_vals[i]:8.3f}"
+                                if i < len(right_vals)
+                                else " " * 8
+                            )
+                            print(f"  {name:<{name_w}}  {l_str}  {r_str}")
 
                     time.sleep(0.016)
 

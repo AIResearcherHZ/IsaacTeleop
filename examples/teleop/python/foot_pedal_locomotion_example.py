@@ -15,7 +15,7 @@ import sys
 import time
 from pathlib import Path
 
-from isaacteleop.cloudxr import CloudXRLauncher
+from cloudxr_compat import CloudXRLauncher
 from isaacteleop.retargeters import (
     FootPedalRootCmdRetargeter,
     FootPedalRootCmdRetargeterConfig,
