@@ -1,0 +1,32 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+include "pose.fbs";
+include "timestamp.fbs";
+
+namespace core;
+
+struct ImuBodyPose {
+    pose: Pose;
+
+    is_valid: bool;
+}
+
+table ImuPostureOutput {
+    waist: ImuBodyPose (id: 0);
+
+    left_elbow: ImuBodyPose (id: 1);
+
+    right_elbow: ImuBodyPose (id: 2);
+}
+
+table ImuPostureOutputTracked {
+    data: ImuPostureOutput (id: 0);
+}
+
+table ImuPostureOutputRecord {
+    data: ImuPostureOutput (id: 0);
+    timestamp: DeviceDataTimestamp (id: 1);
+}
+
+root_type ImuPostureOutputRecord;

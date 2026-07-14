@@ -8,6 +8,7 @@ pybind11_add_module(schema_py
     hand_bindings.h
     haptic_command_bindings.h
     head_bindings.h
+    imu_posture_bindings.h
     joint_state_bindings.h
     message_channel_bindings.h
     pedals_bindings.h

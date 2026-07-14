@@ -39,6 +39,7 @@ set(_cf_exclude_patterns
   ".*/build/.*"
   ".*/deps/.*"
   ".*/manus/ManusSDK/.*"
+  ".*/imu_posture/solarxr_generated\\.h"
   ".*/node_modules/.*"
   ".*/third_party/.*"
   ".*/venv/.*"

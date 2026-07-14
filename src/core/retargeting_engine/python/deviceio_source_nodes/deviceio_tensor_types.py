@@ -18,6 +18,7 @@ from isaacteleop.schema import (
     HandPoseTrackedT,
     ControllerSnapshotTrackedT,
     Generic3AxisPedalOutputTrackedT,
+    ImuPostureOutputTrackedT,
     JointStateOutputTrackedT,
     FullBodyPosePicoTrackedT,
     MessageChannelMessagesTrackedT,
@@ -97,6 +98,26 @@ class Generic3AxisPedalOutputTrackedType(TensorType):
         if not isinstance(value, Generic3AxisPedalOutputTrackedT):
             raise TypeError(
                 f"Expected Generic3AxisPedalOutputTrackedT for '{self.name}', got {type(value).__name__}"
+            )
+
+
+class ImuPostureOutputTrackedType(TensorType):
+    """ImuPostureOutputTrackedT wrapper type from DeviceIO ImuPostureTracker."""
+
+    def __init__(self, name: str) -> None:
+        super().__init__(name)
+
+    def _check_instance_compatibility(self, other: TensorType) -> bool:
+        if not isinstance(other, ImuPostureOutputTrackedType):
+            raise TypeError(
+                f"Expected ImuPostureOutputTrackedType, got {type(other).__name__}"
+            )
+        return True
+
+    def validate_value(self, value: Any) -> None:
+        if not isinstance(value, ImuPostureOutputTrackedT):
+            raise TypeError(
+                f"Expected ImuPostureOutputTrackedT for '{self.name}', got {type(value).__name__}"
             )
 
 
@@ -229,6 +250,18 @@ def DeviceIOGeneric3AxisPedalOutputTracked() -> TensorGroupType:
     return TensorGroupType(
         "deviceio_generic_3axis_pedal_output",
         [Generic3AxisPedalOutputTrackedType("pedal_tracked")],
+    )
+
+
+def DeviceIOImuPostureOutputTracked() -> TensorGroupType:
+    """Tracked IMU posture data from DeviceIO ImuPostureTracker.
+
+    Contains:
+        posture_tracked: ImuPostureOutputTrackedT wrapper (always set; .data is None when inactive)
+    """
+    return TensorGroupType(
+        "deviceio_imu_posture_output",
+        [ImuPostureOutputTrackedType("posture_tracked")],
     )
 
 

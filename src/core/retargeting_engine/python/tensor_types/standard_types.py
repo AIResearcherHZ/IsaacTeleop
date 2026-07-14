@@ -300,6 +300,51 @@ def RobotHandJoints(name: str, joint_names: list[str]) -> TensorGroupType:
 # ============================================================================
 
 
+def ImuPostureInput() -> TensorGroupType:
+    """
+    Standard TensorGroupType for IMU posture targets from an external body-tracking
+    stack (e.g. SlimeVR via the imu_posture plugin).
+
+    Matches the ImuPostureOutput schema from imu_posture.fbs. Poses are 7-D
+    [x, y, z, qx, qy, qz, qw] in the tracking world frame; validity is one
+    uint8 flag per part in (waist, left_elbow, right_elbow) order.
+
+    Fields:
+        - waist_pose: (7,) float32 array
+        - left_elbow_pose: (7,) float32 array
+        - right_elbow_pose: (7,) float32 array
+        - valid: (3,) uint8 array
+
+    Returns:
+        TensorGroupType for IMU posture data
+
+    Schema reference: IsaacTeleop/src/core/schema/fbs/imu_posture.fbs
+    """
+    return TensorGroupType(
+        "imu_posture",
+        [
+            NDArrayType(
+                "posture_waist_pose", shape=(7,), dtype=DLDataType.FLOAT, dtype_bits=32
+            ),
+            NDArrayType(
+                "posture_left_elbow_pose",
+                shape=(7,),
+                dtype=DLDataType.FLOAT,
+                dtype_bits=32,
+            ),
+            NDArrayType(
+                "posture_right_elbow_pose",
+                shape=(7,),
+                dtype=DLDataType.FLOAT,
+                dtype_bits=32,
+            ),
+            NDArrayType(
+                "posture_valid", shape=(3,), dtype=DLDataType.UINT, dtype_bits=8
+            ),
+        ],
+    )
+
+
 def Generic3AxisPedalInput() -> TensorGroupType:
     """
     Standard TensorGroupType for generic 3-axis foot pedal data.

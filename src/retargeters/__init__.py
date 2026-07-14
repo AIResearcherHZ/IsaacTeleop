@@ -98,6 +98,13 @@ _LAZY_IMPORTS: dict[str, tuple[str, str, str | None]] = {
         "FootPedalRootCmdRetargeterConfig",
         None,
     ),
+    # .posture_retargeter (IMU posture: waist + elbow targets -> joint IK)
+    "PostureRetargeter": (".posture_retargeter", "PostureRetargeter", "retargeters"),
+    "PostureRetargeterConfig": (
+        ".posture_retargeter",
+        "PostureRetargeterConfig",
+        "retargeters",
+    ),
     # .gripper_retargeter
     "GripperRetargeter": (".gripper_retargeter", "GripperRetargeter", None),
     "GripperRetargeterConfig": (".gripper_retargeter", "GripperRetargeterConfig", None),
@@ -221,6 +228,8 @@ __all__ = [
     "JointStateRetargeter",
     "JointStateRetargeterConfig",
     "Se3AbsRetargeter",
+    "PostureRetargeter",
+    "PostureRetargeterConfig",
     "Se3RelRetargeter",
     "Se3RetargeterConfig",
     # Sharpa hand retargeters (require grounding extra: robotic_grounding)

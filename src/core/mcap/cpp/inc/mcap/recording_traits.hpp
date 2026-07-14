@@ -52,6 +52,13 @@ struct PedalRecordingTraits
     static constexpr std::array replay_channels = { "pedals_tracked" };
 };
 
+struct ImuPostureRecordingTraits
+{
+    static constexpr std::string_view schema_name = "core.ImuPostureOutputRecord";
+    static constexpr std::array recording_channels = { "imu_posture", "imu_posture_tracked" };
+    static constexpr std::array replay_channels = { "imu_posture_tracked" };
+};
+
 struct JointStateRecordingTraits
 {
     static constexpr std::string_view schema_name = "core.JointStateOutputRecord";

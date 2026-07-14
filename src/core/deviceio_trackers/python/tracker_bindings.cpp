@@ -7,6 +7,7 @@
 #include <deviceio_trackers/generic_3axis_pedal_tracker.hpp>
 #include <deviceio_trackers/hand_tracker.hpp>
 #include <deviceio_trackers/head_tracker.hpp>
+#include <deviceio_trackers/imu_posture_tracker.hpp>
 #include <deviceio_trackers/joint_state_tracker.hpp>
 #include <deviceio_trackers/message_channel_tracker.hpp>
 #include <deviceio_trackers/tensor_push_tracker.hpp>
@@ -151,6 +152,16 @@ PYBIND11_MODULE(_deviceio_trackers, m)
                const core::ITrackerSession& session) -> core::Generic3AxisPedalOutputTrackedT
             { return self.get_data(session); },
             py::arg("session"), "Get the current foot pedal tracked state (data is None when no data available)");
+
+    py::class_<core::ImuPostureTracker, core::ITracker, std::shared_ptr<core::ImuPostureTracker>>(m, "ImuPostureTracker")
+        .def(py::init<const std::string&, size_t>(), py::arg("collection_id"),
+             py::arg("max_flatbuffer_size") = core::ImuPostureTracker::DEFAULT_MAX_FLATBUFFER_SIZE,
+             "Construct an ImuPostureTracker for the given tensor collection ID")
+        .def(
+            "get_posture_data",
+            [](const core::ImuPostureTracker& self, const core::ITrackerSession& session) -> core::ImuPostureOutputTrackedT
+            { return self.get_data(session); },
+            py::arg("session"), "Get the current IMU posture tracked state (data is None when no data available)");
 
     py::class_<core::TensorPushTracker, core::ITracker, std::shared_ptr<core::TensorPushTracker>> tensor_push_tracker(
         m, "TensorPushTracker");

@@ -9,6 +9,7 @@ from .head_source import HeadSource
 from .hands_source import HandsSource
 from .controllers_source import ControllersSource
 from .pedals_source import Generic3AxisPedalSource
+from .imu_posture_source import ImuPostureSource
 from .joint_state_source import JointStateSource
 from .full_body_source import FullBodySource
 from .message_channel_source import MessageChannelSource
@@ -24,12 +25,14 @@ from .deviceio_tensor_types import (
     HandPoseTrackedType,
     ControllerSnapshotTrackedType,
     Generic3AxisPedalOutputTrackedType,
+    ImuPostureOutputTrackedType,
     JointStateOutputTrackedType,
     FullBodyPosePicoTrackedType,
     DeviceIOHeadPoseTracked,
     DeviceIOHandPoseTracked,
     DeviceIOControllerSnapshotTracked,
     DeviceIOGeneric3AxisPedalOutputTracked,
+    DeviceIOImuPostureOutputTracked,
     DeviceIOJointStateOutputTracked,
     DeviceIOFullBodyPosePicoTracked,
     MessageChannelMessagesTrackedType,
@@ -47,6 +50,7 @@ __all__ = [
     "HandsSource",
     "ControllersSource",
     "Generic3AxisPedalSource",
+    "ImuPostureSource",
     "JointStateSource",
     "FullBodySource",
     "MessageChannelSource",
@@ -59,6 +63,7 @@ __all__ = [
     "HandPoseTrackedType",
     "ControllerSnapshotTrackedType",
     "Generic3AxisPedalOutputTrackedType",
+    "ImuPostureOutputTrackedType",
     "JointStateOutputTrackedType",
     "FullBodyPosePicoTrackedType",
     "MessageChannelMessagesTrackedType",
@@ -68,6 +73,7 @@ __all__ = [
     "DeviceIOHandPoseTracked",
     "DeviceIOControllerSnapshotTracked",
     "DeviceIOGeneric3AxisPedalOutputTracked",
+    "DeviceIOImuPostureOutputTracked",
     "DeviceIOJointStateOutputTracked",
     "DeviceIOFullBodyPosePicoTracked",
     "DeviceIOMessageChannelMessagesTracked",

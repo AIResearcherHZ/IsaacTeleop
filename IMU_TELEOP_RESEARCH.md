@@ -62,7 +62,7 @@ SlimeVR 承担:标定(full reset / mounting reset / 身体比例 AutoBone,GUI �
 
 ### 环 A:模拟 tracker → SlimeVR → SolarXR(不涉及 IsaacTeleop)
 
-1. 写 `sim_trackers.py`:按 SlimeVR 固件 UDP 协议(端口 6969,照 Sender-Example)伪装 3 个 tracker,发送脚本化四元数——如肘部 0°→90° 正弦摆动、腰部定角前倾,波形参数已知
+1. 写 `sim_trackers.py`:按 SlimeVR 固件 UDP 协议(端口 6969,照 Sender-Example)伪装 3 个 tracker,发送脚本化四元数——如肘部 0°→90° 正弦摆动、腰部定角前倾,波形参数已知，注意坐标系
 2. 写 `sim_head.py`(即 VMC 桥的雏形):向 SlimeVR VMC Port In 发脚本化头位姿(如固定站高 + 缓慢平移)
 3. SlimeVR GUI 中完成一次 mounting / 身体比例设置(模拟数据同样适用),确认骨架跟随
 4. 写 `solarxr_probe.py`:连 `ws://localhost:21110`,订阅 data-feed,打印腰/肘位姿

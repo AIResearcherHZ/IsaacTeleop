@@ -35,6 +35,11 @@ from ._schema import (
     Generic3AxisPedalOutput,
     Generic3AxisPedalOutputTrackedT,
     Generic3AxisPedalOutputRecord,
+    # IMU posture types.
+    ImuBodyPose,
+    ImuPostureOutput,
+    ImuPostureOutputTrackedT,
+    ImuPostureOutputRecord,
     # Joint-state types (generic joint-space devices: leader arms, exoskeletons, ...).
     JointState,
     JointStateOutput,
@@ -90,6 +95,11 @@ __all__ = [
     "Generic3AxisPedalOutput",
     "Generic3AxisPedalOutputTrackedT",
     "Generic3AxisPedalOutputRecord",
+    # IMU posture types.
+    "ImuBodyPose",
+    "ImuPostureOutput",
+    "ImuPostureOutputTrackedT",
+    "ImuPostureOutputRecord",
     # Joint-state types (generic joint-space devices).
     "JointState",
     "JointStateOutput",

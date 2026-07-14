@@ -20,6 +20,7 @@ from .standard_types import (
     ControllerInput,
     Generic3AxisPedalInput,
     FullBodyInput,
+    ImuPostureInput,
 )
 
 
@@ -45,6 +46,9 @@ Generic3AxisPedalInputIndex: Any = _create_index_enum(
 )
 FullBodyInputIndex: Any = _create_index_enum(
     "FullBodyInputIndex", FullBodyInput(), "body_"
+)
+ImuPostureInputIndex: Any = _create_index_enum(
+    "ImuPostureInputIndex", ImuPostureInput(), "posture_"
 )
 
 
