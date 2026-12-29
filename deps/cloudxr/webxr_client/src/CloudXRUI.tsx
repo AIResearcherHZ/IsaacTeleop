@@ -16,45 +16,56 @@
  */
 
 /**
- * CloudXRUI.tsx - CloudXR User Interface Component
+ * CloudXRUI.tsx - CloudXR in-headset control panel.
  *
- * This component renders the in-VR user interface for the CloudXR application using
- * React Three UIKit. It provides:
- * - Server connection information and status display
- * - Interactive control buttons (Start Teleop, Reset Teleop, Disconnect)
- * - Responsive button layout with hover effects
- * - Integration with parent component event handlers
- * - Configurable position and rotation in world space for flexible UI placement
- * - Draggable handle bar for repositioning the UI in 3D space
- * - Face-camera rotation for optimal viewing angle (Y-axis only)
- * - Panel depth: full control panel, compact (when "minimize on play" and teleop active), or hidden
- *   (semi-transparent Show + slim drag handle).
+ * One GooeyXR panel (see ./gooey/teleopPanel.ts) parented under the R3F scene. The component owns
+ * everything the panel does not know about: head-relative placement and following, the drag offset,
+ * the "minimize on play" and hidden views, keyboard shortcuts, XR controller rays and the select
+ * events that feed GooeyXR's input, and teardown. It renders no React tree; per-frame data goes
+ * from signals into the panel's fixed-size slots without a React render.
  *
- * The UI is positioned in 3D space and designed for VR/AR interaction with
- * visual feedback and clear button labeling. All interactions are passed
- * back to the parent component through callback props.
+ * Input is forwarded from three's XR controllers (renderer.xr.getController), so the panel works
+ * beside the @react-three/xr stack without taking over rendering or its pointer events.
  */
 
-import arrowLeftStartOnRectangleSvg from './icons/arrow-left-start-on-rectangle.svg';
-import arrowUturnLeftSvg from './icons/arrow-uturn-left.svg';
-import playCircleSvg from './icons/play-circle.svg';
-import { PerformanceCanvasImage } from '@helpers/react/PerformanceCanvasImage';
-import { useXRButton } from '@helpers/react/useXRButton';
 import { ReadonlySignal } from '@preact/signals-react';
-import { useFrame } from '@react-three/fiber';
-import { Handle, HandleTarget, HandleState } from '@react-three/handle';
-import { Container, Text, Image } from '@react-three/uikit';
-import { Button } from '@react-three/uikit-default';
-import React, { useRef, useState, useEffect } from 'react';
-import { Color, Group, Mesh, MeshStandardMaterial, Object3D, Vector3 } from 'three';
-import { damp } from 'three/src/math/MathUtils.js';
+import { useFrame, useThree } from '@react-three/fiber';
+import { useEffect, useRef, useState } from 'react';
+import { Camera, Raycaster, Vector3 } from 'three';
 
-// Face-camera rotation constants
-const FACE_CAMERA_DAMPING = 10; // Higher = faster rotation toward camera
+import {
+  ControlPanelLayoutOptions,
+  ControlPanelPosition,
+  getControlPanelPositionVector,
+} from '@helpers/react/utils';
 
-/** Display size for the Performance metrics slot (width and height passed to PerformanceCanvasImage and its container). */
-const METRIC_SLOT_WIDTH = 512;
-const METRIC_SLOT_HEIGHT = 250;
+import { createGooeyInput, type GooeyInput, releaseUnusedBatches } from '../gooeyxr/src/index';
+import { registerPanelIcons } from './gooey/icons';
+import { loadGooeyFont } from './gooey/loadFont';
+import {
+  createTeleopPanel,
+  type NoticeLevel,
+  type TeleopActions,
+  type TeleopMetrics,
+  type TeleopPanel,
+  type TeleopState,
+} from './gooey/teleopPanel';
+import { createXRTouchBridge, type XRTouchBridge } from './gooey/xrTouchBridge';
+import { isEditableKeyboardTarget, useRecorder, useTeleopShortcutHandler } from './RecorderContext';
+
+const WORLD_FORWARD = new Vector3(0, 0, -1);
+// Synthesized via CDP by oob_teleop_adb.py's _cdp_send_reset_panel_key - keep in sync.
+const RESET_PANEL_KEY = 'r'; // compared against event.key.toLowerCase()
+const MINIMIZE_ON_PLAY_KEY = 'cxr.isaac.minimizeOnPlay';
+
+/** XR pointers forwarded to the panel: the two controllers (or hands) three exposes. */
+const CONTROLLER_COUNT = 2;
+/** Fingertip touch pointers the panel tracks at once, after the controllers' pointer indices. */
+const TOUCH_POINTER_COUNT = 4;
+
+// Minimum panel movement (metres) before continuous head-tracking emits another pose log line -
+// large enough to skip per-frame jitter, small enough that a real reposition is still caught.
+const TRACKING_LOG_EPSILON_M = 0.02;
 
 interface CloudXRUIProps {
   onStartTeleop?: () => void;
@@ -68,566 +79,512 @@ interface CloudXRUIProps {
   onCountdownIncrease?: () => void;
   onCountdownDecrease?: () => void;
   countdownDisabled?: boolean;
+  /** Fixed room position used until the first head-relative placement. */
   position?: [number, number, number];
-  rotation?: [number, number, number];
-  /** Computed signal for render FPS text - updates without React re-render */
-  renderFpsText?: ReadonlySignal<string>;
-  /** Computed signal for streaming FPS text - updates without React re-render */
-  streamingFpsText?: ReadonlySignal<string>;
-  /** Computed signal for pose-to-render latency text - updates without React re-render */
-  poseToRenderText?: ReadonlySignal<string>;
+  /** Same setting used for the initial world-space `position` above - reused by
+   * resetPanelRelativeToHead so a reset reproduces the same left/center/right choice. */
+  controlPanelPosition?: ControlPanelPosition;
+  /** Same layout constants used to compute `position` above. */
+  controlPanelLayout?: ControlPanelLayoutOptions;
+  /** When true, the panel follows the headset every frame instead of staying at a fixed room
+   * position. A drag still works: the dragged position becomes the new head-relative offset. */
+  trackHeadset?: boolean;
+  /** Raw metric signals; reading them never causes a React render. */
+  renderFps?: ReadonlySignal<number | null>;
+  /** The rate operator intent reaches the robot. */
+  poseSendFps?: ReadonlySignal<number | null>;
+  streamingFps?: ReadonlySignal<number | null>;
+  poseToRenderMs?: ReadonlySignal<number | null>;
+  /** Live session quality 0-4 ({@link CloudXR.QualityScore}); drives the HUD quality bars. */
+  sessionQuality?: ReadonlySignal<number>;
+  /** Network test status line; empty when no test is running or configured. */
+  streamTestText?: ReadonlySignal<string>;
+  /** Traffic-light color for {@link streamTestText}. */
+  streamTestColor?: ReadonlySignal<string>;
   /** From settings: hide control panel when immersive XR begins. */
   panelHiddenAtStart?: boolean;
   /** Immersive XR active; used to apply panelHiddenAtStart on session enter. */
   isXRMode?: boolean;
+  /** Show input recording controls in the XR panel. */
+  showRecordingControls?: boolean;
+  /** Workstation notice title; empty when no notice is active. */
+  systemNoticeTitleText?: ReadonlySignal<string>;
+  /** Workstation notice body (one unmet requirement per line). */
+  systemNoticeBodyText?: ReadonlySignal<string>;
+  /** Whether a workstation notice is currently active. */
+  systemNoticeVisible?: boolean;
+  /** Severity of the active notice; selects the banner palette. */
+  systemNoticeLevel?: NoticeLevel;
+  /** Dismiss the workstation notice. */
+  onDismissSystemNotice?: () => void;
+  /** Reports an asynchronous panel setup failure (font or icon load, panel creation). */
+  onError?: (message: string) => void;
+  /** Reports that panel setup finished, so a failure reported earlier by `onError` no longer applies. */
+  onPanelReady?: () => void;
 }
 
-// Reusable objects for face-camera rotation (avoid allocations in render loop)
-const cameraPositionHelper = new Vector3();
-const uiPositionHelper = new Vector3();
+// Scratch objects for the head-yaw math (no allocation per frame while tracking or dragging).
+const headYawForward = new Vector3();
+const headYawHorizontal = new Vector3();
+const headOffsetWorld = new Vector3();
 
-// Handle hover colors (module-level to avoid per-render allocations)
-const HANDLE_COLOR_DEFAULT = new Color('#666666');
-const HANDLE_COLOR_HOVER = new Color('#aaaaaa');
-
-// Workaround for @pmndrs/handle defaultApply behavior: defaultApply copies
-// state.current.quaternion to the target on every drag frame AND on drag release.
-// With rotate={false}, state.current.quaternion is always the drag-start quaternion,
-// so it resets our face-camera rotation on every frame (priority -1 runs before
-// face-camera priority 0) and wipes it entirely on drag release.
-// By providing a custom apply that skips quaternion, face-camera owns rotation fully.
-// Scale is intentionally omitted too: scale={false} keeps it constant, so copying
-// it would be a no-op. If scale is ever enabled on this Handle, add it back here.
-function applyPositionSkipRotation(state: HandleState<unknown>, target: Object3D): void {
-  target.position.copy(state.current.position);
+/** The camera's horizontal facing angle, ignoring pitch so the panel never lands above or below eye level. */
+function headYaw(cam: Camera): number {
+  headYawForward.copy(WORLD_FORWARD).applyQuaternion(cam.quaternion);
+  headYawForward.y = 0;
+  if (headYawForward.lengthSq() < 1e-8) {
+    return 0;
+  }
+  return Math.atan2(-headYawForward.x, -headYawForward.z);
 }
 
-export default function CloudXR3DUI({
-  onStartTeleop,
-  onDisconnect,
-  onResetTeleop,
-  serverAddress = '127.0.0.1',
-  sessionStatus = 'Disconnected',
-  playLabel = 'Play',
-  playInProgress = false,
-  countdownSeconds,
-  onCountdownIncrease,
-  onCountdownDecrease,
-  countdownDisabled = false,
-  position = [1.8, 1.75, -1.3],
-  rotation = [0, 0, 0], // Note: Y rotation is controlled by face-camera logic
-  renderFpsText,
-  streamingFpsText,
-  poseToRenderText,
-  panelHiddenAtStart = false,
-  isXRMode = false,
-}: CloudXRUIProps) {
-  const MINIMIZE_ON_PLAY_KEY = 'cxr.isaac.minimizeOnPlay';
+/**
+ * Projects a head-relative `offset` into world space: X/Z rotate with the head's yaw, Y is an
+ * absolute world height. Returns a shared vector; use it before the next call. Only call with a
+ * camera whose transform is current for this frame.
+ */
+function worldPositionFromHeadOffset(cam: Camera, offset: Vector3): Vector3 {
+  const yaw = headYaw(cam);
+  const cos = Math.cos(yaw);
+  const sin = Math.sin(yaw);
+  headYawHorizontal.set(offset.x * cos + offset.z * sin, 0, -offset.x * sin + offset.z * cos);
+  return headOffsetWorld.set(
+    cam.position.x + headYawHorizontal.x,
+    offset.y,
+    cam.position.z + headYawHorizontal.z
+  );
+}
 
-  const groupRef = useRef<Group>(null);
-  const handleRef = useRef<Mesh>(null);
-  const xrButton = useXRButton();
-  // useState(initializer): React calls the fn once on mount to get the initial value; it returns [value, setter]. Setter used in onClick below.
-  const [minimizeOnPlay, setMinimizeOnPlay] = useState(() => {
-    try {
-      const saved = localStorage.getItem(MINIMIZE_ON_PLAY_KEY);
-      return saved === 'true';
-    } catch {
-      return false;
-    }
-  });
+/** The inverse of {@link worldPositionFromHeadOffset}: writes the head-relative offset of `world` into `target`. */
+function headOffsetFromWorld(cam: Camera, world: Vector3, target: Vector3): Vector3 {
+  const yaw = headYaw(cam);
+  const cos = Math.cos(yaw);
+  const sin = Math.sin(yaw);
+  const dx = world.x - cam.position.x;
+  const dz = world.z - cam.position.z;
+  return target.set(dx * cos - dz * sin, world.y, dx * sin + dz * cos);
+}
 
-  /** Control panel hidden: small Show control (see settings to hide control panel on XR enter). */
+/** Logs all three poses in one line so a test or operator can confirm the panel lands near the headset. */
+function logPanelPose(cam: Camera, offset: Vector3, target: Vector3): void {
+  console.debug(
+    `[CloudXRUI] headset=(${cam.position.x.toFixed(2)}, ${cam.position.y.toFixed(2)}, ${cam.position.z.toFixed(2)}) ` +
+      `relative=(${offset.x.toFixed(2)}, ${offset.y.toFixed(2)}, ${offset.z.toFixed(2)}) ` +
+      `world=(${target.x.toFixed(2)}, ${target.y.toFixed(2)}, ${target.z.toFixed(2)})`
+  );
+}
+
+/** The persisted "minimize on play" setting; storage may be unavailable. */
+function loadMinimizeOnPlay(): boolean {
+  try {
+    return localStorage.getItem(MINIMIZE_ON_PLAY_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+export default function CloudXR3DUI(props: CloudXRUIProps): null {
+  const { gl, scene, camera } = useThree();
+  const recorder = useRecorder();
+  const latest = useRef(props);
+  latest.current = props;
+  const latestRecorder = useRef(recorder);
+  latestRecorder.current = recorder;
+
+  const [minimizeOnPlay, setMinimizeOnPlay] = useState(loadMinimizeOnPlay);
+  /** Control panel hidden: only a small Show control remains (see settings to hide on XR enter). */
   const [panelHidden, setPanelHidden] = useState(false);
-  const prevXRMode = useRef(false);
+  const latestView = useRef({ minimizeOnPlay, panelHidden });
+  latestView.current = { minimizeOnPlay, panelHidden };
 
-  useEffect(() => {
-    if (isXRMode && !prevXRMode.current) {
-      setPanelHidden(panelHiddenAtStart);
+  const panelRef = useRef<TeleopPanel | null>(null);
+  const inputRef = useRef<GooeyInput | null>(null);
+  const touchBridgeRef = useRef<XRTouchBridge | null>(null);
+  /**
+   * The head-relative offset applied every frame while trackHeadset is on: X/Z rotate with the
+   * head's yaw, Y is an absolute world height. Starts at the config-derived default and is
+   * overwritten by a drag, so tracking continues from the dragged spot for the rest of the session.
+   */
+  const headOffset = useRef(new Vector3());
+  const lastLoggedWorld = useRef<Vector3 | null>(null);
+  const needsInitialPlacement = useRef(false);
+  const previousXRMode = useRef(false);
+  const shownNotice = useRef({ title: '', body: '' });
+  /**
+   * The last metrics handed to the panel, so unchanged samples cost no object and no slot writes.
+   * Null until a panel exists and has received its first full-view frame of samples.
+   */
+  const sentMetrics = useRef<TeleopMetrics | null>(null);
+
+  const handleTeleopShortcut = useTeleopShortcutHandler({
+    recordingEnabled: props.showRecordingControls ?? false,
+    startTeleop: props.onStartTeleop,
+    teleopStartDisabled: props.playInProgress ?? false,
+    resetTeleop: props.onResetTeleop,
+  });
+  const latestShortcut = useRef(handleTeleopShortcut);
+  latestShortcut.current = handleTeleopShortcut;
+
+  /** The state the panel shows, derived from the latest props and the local view state. */
+  function currentState(): TeleopState {
+    const p = latest.current;
+    const r = latestRecorder.current;
+    const { minimizeOnPlay: minimize, panelHidden: hidden } = latestView.current;
+    const compact = minimize && (p.playInProgress ?? false);
+    return {
+      view: hidden ? 'hidden' : compact ? 'compact' : 'full',
+      serverAddress: p.serverAddress ?? '127.0.0.1',
+      sessionStatus: p.sessionStatus ?? 'Disconnected',
+      playLabel: p.playLabel ?? 'Play',
+      playInProgress: p.playInProgress ?? false,
+      countdownSeconds: p.countdownSeconds ?? 0,
+      countdownDisabled: p.countdownDisabled ?? false,
+      minimizeOnPlay: minimize,
+      showRecordingControls: p.showRecordingControls ?? false,
+      recorderMode: r.mode,
+      recordingInterrupted: r.recordingInterrupted,
+      savedRecording: r.savedRecording != null,
+      notice: {
+        visible: p.systemNoticeVisible ?? false,
+        level: p.systemNoticeLevel ?? 'warning',
+        title: p.systemNoticeTitleText?.value ?? '',
+        body: p.systemNoticeBodyText?.value ?? '',
+      },
+    };
+  }
+
+  /** The config-derived head-relative default for the current settings. */
+  function configuredOffset(target: Vector3): Vector3 {
+    const p = latest.current;
+    const [x, y, z] = getControlPanelPositionVector(
+      p.controlPanelPosition ?? 'center',
+      p.controlPanelLayout ?? { distance: 1.8, height: 1.85, angleDegrees: 70 }
+    );
+    return target.set(x, y, z);
+  }
+
+  /** Whether the current frame has a real viewer pose (always true outside XR). */
+  function hasViewerPose(): boolean {
+    if (!gl.xr.isPresenting) {
+      return true;
     }
-    prevXRMode.current = isXRMode;
-  }, [isXRMode, panelHiddenAtStart]);
+    const frame = gl.xr.getFrame() as XRFrame | null;
+    const space = gl.xr.getReferenceSpace();
+    return !!frame && !!space && frame.getViewerPose(space) != null;
+  }
+
+  /**
+   * Resets the offset to the configured default (discarding a drag-derived one) and moves the panel
+   * there. `unhide` is true for an explicit reset - the fix for a panel hidden or dragged out of
+   * reach - and false for initial placement, which must not override panelHiddenAtStart.
+   */
+  function resetPanelRelativeToHead(unhide: boolean): void {
+    const panel = panelRef.current;
+    if (!panel) {
+      return;
+    }
+    configuredOffset(headOffset.current);
+    const target = worldPositionFromHeadOffset(camera, headOffset.current);
+    panel.root.setPosition(target.x, target.y, target.z);
+    logPanelPose(camera, headOffset.current, target);
+    lastLoggedWorld.current = target.clone();
+    if (unhide) {
+      setPanelHidden(false);
+    }
+  }
+  const resetRef = useRef(resetPanelRelativeToHead);
+  resetRef.current = resetPanelRelativeToHead;
+
+  // Mount: one panel, one input, three controller listeners; safe against unmount during font load.
+  useEffect(() => {
+    let cancelled = false;
+    let input: GooeyInput | null = null;
+    let panel: TeleopPanel | null = null;
+    let touchBridge: XRTouchBridge | null = null;
+    const owner = scene; // captured now: refs may be cleared before cleanup runs
+
+    const rayOrigin = new Vector3();
+    const rayDirection = new Vector3();
+    /** Aims `raycaster` along controller `index`'s current -Z; false until three has posed it. */
+    const aimController = (index: number, raycaster: Raycaster): boolean => {
+      if (index >= CONTROLLER_COUNT) {
+        return touchBridge?.aim(index, raycaster) ?? false; // a fingertip, aimed through its contact
+      }
+      const controller = gl.xr.getController(index);
+      if (!controller.visible) {
+        return false; // three hides a controller that is not tracked
+      }
+      controller.updateMatrixWorld(true); // the pose lands just before render; matrixWorld is stale
+      rayOrigin.setFromMatrixPosition(controller.matrixWorld);
+      rayDirection.set(0, 0, -1).transformDirection(controller.matrixWorld);
+      raycaster.set(rayOrigin, rayDirection);
+      return true;
+    };
+
+    const controllerListeners = Array.from({ length: CONTROLLER_COUNT }, (_, index) => {
+      const controller = gl.xr.getController(index);
+      const onStart = () => input?.pressController(index);
+      const onEnd = () => input?.releaseController(index);
+      // A controller that disconnects, or whose slot another source later takes, must not keep a press.
+      const onSourceChange = () => input?.cancelController(index);
+      controller.addEventListener('selectstart', onStart);
+      controller.addEventListener('selectend', onEnd);
+      controller.addEventListener('connected', onSourceChange);
+      controller.addEventListener('disconnected', onSourceChange);
+      return { controller, onStart, onEnd, onSourceChange };
+    });
+    // Presses from before a session boundary must not carry across it (a select-end may never arrive).
+    const onSessionBoundary = () => {
+      touchBridge?.reset();
+      input?.cancelAll();
+    };
+    gl.xr.addEventListener('sessionstart', onSessionBoundary);
+    gl.xr.addEventListener('sessionend', onSessionBoundary);
+
+    const setup = async () => {
+      await Promise.all([loadGooeyFont(), registerPanelIcons()]);
+      if (cancelled) {
+        return;
+      }
+      const actions = (): TeleopActions => {
+        const p = latest.current;
+        const r = latestRecorder.current;
+        return {
+          onStartTeleop: () => p.onStartTeleop?.(),
+          onResetTeleop: () => p.onResetTeleop?.(),
+          onDisconnect: () => p.onDisconnect?.(),
+          onCountdownIncrease: () => p.onCountdownIncrease?.(),
+          onCountdownDecrease: () => p.onCountdownDecrease?.(),
+          onToggleMinimize: () => setMinimizeOnPlay(value => !value),
+          onHide: () => setPanelHidden(true),
+          onShow: () => setPanelHidden(false),
+          onStartRecord: r.startRecord,
+          onStopRecord: r.stopRecord,
+          onStartReplay: r.startReplay,
+          onStopReplay: r.stopReplay,
+          onSaveRecording: r.onSaveRecording,
+          onDismissNotice: () => p.onDismissSystemNotice?.(),
+        };
+      };
+      panel = createTeleopPanel({
+        parent: owner,
+        getActions: actions,
+        initial: currentState(),
+        // A genuine drag becomes the head-relative offset while following; programmatic moves never come here.
+        onMove: position => {
+          if (latest.current.trackHeadset) {
+            headOffsetFromWorld(camera, position as Vector3, headOffset.current);
+          }
+        },
+      });
+      const [x, y, z] = latest.current.position ?? [0, 1.5, -1];
+      panel.root.setPosition(x, y, z);
+      panelRef.current = panel;
+      sentMetrics.current = null;
+      touchBridge = createXRTouchBridge({
+        root: panel.root.object3D,
+        getInput: () => input,
+        firstIndex: CONTROLLER_COUNT,
+        slotCount: TOUCH_POINTER_COUNT,
+      });
+      touchBridgeRef.current = touchBridge;
+      input = createGooeyInput(panel.root, {
+        camera,
+        canvas: gl.domElement,
+        releaseTarget: window,
+        controllerCount: CONTROLLER_COUNT + TOUCH_POINTER_COUNT,
+        isPresenting: () => gl.xr.isPresenting,
+        aimController,
+      });
+      inputRef.current = input;
+      latest.current.onPanelReady?.();
+    };
+    setup().catch((error: unknown) => {
+      if (!cancelled) {
+        latest.current.onError?.(
+          `Failed to initialize the control panel: ${error instanceof Error ? error.message : String(error)}`
+        );
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      gl.xr.removeEventListener('sessionstart', onSessionBoundary);
+      gl.xr.removeEventListener('sessionend', onSessionBoundary);
+      for (const { controller, onStart, onEnd, onSourceChange } of controllerListeners) {
+        controller.removeEventListener('selectstart', onStart);
+        controller.removeEventListener('selectend', onEnd);
+        controller.removeEventListener('connected', onSourceChange);
+        controller.removeEventListener('disconnected', onSourceChange);
+      }
+      touchBridge?.dispose(); // before the input, so its cancels still reach a live input
+      touchBridgeRef.current = null;
+      input?.dispose(); // input first, so no press can reach a destroyed panel
+      panel?.destroy(); // then the panel, then the batches of the captured owner
+      releaseUnusedBatches(owner);
+      panelRef.current = null;
+      inputRef.current = null;
+    };
+  }, [gl, scene, camera]);
+
+  // Entering XR hides the panel per the setting and re-arms placement; the placement itself waits for a pose.
+  useEffect(() => {
+    const entered = (props.isXRMode ?? false) && !previousXRMode.current;
+    if (entered) {
+      setPanelHidden(props.panelHiddenAtStart ?? false);
+      needsInitialPlacement.current = true;
+    }
+    previousXRMode.current = props.isXRMode ?? false;
+  }, [props.isXRMode, props.panelHiddenAtStart]);
+
+  // Only host-observable signal for the in-headset panel's visibility (a world-anchored WebXR
+  // scene object, not a DOM element) - lets a host-side watchdog/test tell "panel hidden" apart
+  // from "panel missing" instead of both looking like silence.
+  useEffect(() => {
+    console.debug(`[CloudXRUI] panel visibility: ${panelHidden ? 'hidden' : 'visible'}`);
+  }, [panelHidden]);
 
   // Keep localStorage in sync when the user toggles the option.
   useEffect(() => {
     try {
       localStorage.setItem(MINIMIZE_ON_PLAY_KEY, String(minimizeOnPlay));
-    } catch (_) {}
+    } catch {
+      /* storage unavailable: the setting just does not persist */
+    }
   }, [minimizeOnPlay]);
 
+  // A settings change refreshes the head-relative default quietly; only an explicit reset moves the panel.
+  const layoutDistance = props.controlPanelLayout?.distance;
+  const layoutHeight = props.controlPanelLayout?.height;
+  const layoutAngle = props.controlPanelLayout?.angleDegrees;
   useEffect(() => {
-    if (groupRef.current) {
-      groupRef.current.position.set(position[0], position[1], position[2]);
-    }
-  }, [position[0], position[1], position[2]]);
+    configuredOffset(headOffset.current);
+  }, [props.controlPanelPosition, layoutDistance, layoutHeight, layoutAngle]);
 
-  const isCompact = minimizeOnPlay && playInProgress;
-  const isMinimizedLayout = isCompact || panelHidden;
-  const handleWidth = panelHidden ? 0.12 : isCompact ? 0.28 : 1.0;
-  const handleY = panelHidden ? -0.065 : isCompact ? -0.15 : -0.42;
+  // The room-anchored position follows the `position` prop.
+  const [roomX, roomY, roomZ] = props.position ?? [0, 1.5, -1];
+  useEffect(() => {
+    panelRef.current?.root.setPosition(roomX, roomY, roomZ);
+  }, [roomX, roomY, roomZ]);
 
-  // Face-camera rotation: smoothly rotate UI to face the user (Y-axis only)
-  useFrame((state, dt) => {
-    if (groupRef.current == null) {
-      return;
-    }
-    state.camera.getWorldPosition(cameraPositionHelper);
-    groupRef.current.getWorldPosition(uiPositionHelper);
-
-    // Project onto the horizontal plane (XZ) to get a pure yaw angle.
-    // Using atan2 avoids the 3D-quaternion→Euler extraction that can give wrong
-    // yaw when the camera has significant height offset relative to the panel.
-    const dx = cameraPositionHelper.x - uiPositionHelper.x;
-    const dz = cameraPositionHelper.z - uiPositionHelper.z;
-    let targetY = Math.atan2(dx, dz);
-
-    // Wrap the angular difference to [-π, π] so damp() always takes the
-    // shortest path.  Without this, when the target crosses the ±π boundary
-    // (camera near the side/behind the panel), damp interpolates the long way
-    // around and the panel snaps to face away from the user.
-    const currentY = groupRef.current.rotation.y;
-    let diff = targetY - currentY;
-    diff = diff - Math.round(diff / (2 * Math.PI)) * (2 * Math.PI);
-    targetY = currentY + diff;
-
-    groupRef.current.rotation.y = damp(currentY, targetY, FACE_CAMERA_DAMPING, dt);
+  // Occasional prop changes become in-place updates, or one body rebuild for a structural change.
+  useEffect(() => {
+    panelRef.current?.setState(currentState());
   });
 
-  return (
-    <HandleTarget>
-      <group
-        ref={groupRef}
-        position={position}
-        rotation={rotation}
-        pointerEventsType={{ deny: 'grab' }}
-      >
-        {/* Drag Handle Bar - grab to reposition the panel */}
-        <Handle
-          handleRef={handleRef}
-          targetRef={groupRef}
-          scale={false}
-          multitouch={false}
-          rotate={false}
-          apply={applyPositionSkipRotation}
-        >
-          <mesh
-            ref={handleRef}
-            position={[0, handleY, 0.01]}
-            onPointerEnter={() => {
-              const mat = handleRef.current?.material as MeshStandardMaterial | undefined;
-              if (mat) {
-                mat.color.copy(HANDLE_COLOR_HOVER);
-                mat.opacity = panelHidden ? 0.55 : 0.9;
-              }
-            }}
-            onPointerLeave={() => {
-              const mat = handleRef.current?.material as MeshStandardMaterial | undefined;
-              if (mat) {
-                mat.color.copy(HANDLE_COLOR_DEFAULT);
-                mat.opacity = panelHidden ? 0.35 : 0.6;
-              }
-            }}
-          >
-            <boxGeometry args={[handleWidth, panelHidden ? 0.035 : 0.05, 0.02]} />
-            <meshStandardMaterial
-              color="#666666"
-              transparent
-              opacity={panelHidden ? 0.35 : 0.6}
-              roughness={0.5}
-            />
-          </mesh>
-        </Handle>
+  // Keyboard: recorder shortcuts (only with recording controls) and R to reset the panel.
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      // Unlike a function key, a plain letter can be typed into any of the 2D settings form's
+      // text inputs - don't reset the panel out from under someone typing a server IP. A held
+      // key or a browser chord (Ctrl+R to reload) is not a shortcut press either.
+      if (
+        event.repeat ||
+        event.ctrlKey ||
+        event.altKey ||
+        event.metaKey ||
+        isEditableKeyboardTarget(event.target)
+      ) {
+        return;
+      }
+      // The recorder keys get first refusal, then the panel key; one listener, so the
+      // two sets cannot both fire on the same press.
+      if (latestShortcut.current(event)) {
+        return;
+      }
+      if (event.key.toLowerCase() !== RESET_PANEL_KEY) {
+        return;
+      }
+      inputRef.current?.cancelAll(); // no held press or drag survives the jump
+      resetRef.current(true);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
-        <Container
-          pixelSize={0.001}
-          width={panelHidden ? 128 : isCompact ? 520 : 2000}
-          height={panelHidden ? 128 : isCompact ? 320 : 1400}
-          alignItems="center"
-          justifyContent="center"
-          pointerEvents="auto"
-          padding={panelHidden ? 0 : isCompact ? 24 : 40}
-          sizeX={panelHidden ? 0.2 : isCompact ? 0.87 : 3.33}
-          sizeY={panelHidden ? 0.2 : isCompact ? 0.53 : 2.33}
-          flexDirection="column"
-        >
-          {panelHidden ? (
-            <Button
-              {...xrButton('show-panel', () => setPanelHidden(false))}
-              variant="default"
-              width={112}
-              height={112}
-              borderRadius={56}
-              backgroundColor="rgba(90, 130, 210, 0.42)"
-              hover={{
-                backgroundColor: 'rgba(90, 130, 210, 0.72)',
-                borderColor: 'rgba(255, 255, 255, 0.6)',
-                borderWidth: 2,
-              }}
-            >
-              <Text fontSize={26} color="rgba(255, 255, 255, 0.95)" fontWeight="bold">
-                Show
-              </Text>
-            </Button>
-          ) : isCompact ? (
-            <Container
-              width="100%"
-              flexDirection="column"
-              gap={16}
-              alignItems="center"
-              justifyContent="center"
-              backgroundColor="rgba(40, 40, 40, 0.85)"
-              borderRadius={20}
-              padding={24}
-            >
-              <Button
-                {...xrButton('start-min', onStartTeleop)}
-                variant="default"
-                width={400}
-                height={80}
-                borderRadius={24}
-                backgroundColor="rgba(220, 220, 220, 0.9)"
-                hover={{
-                  backgroundColor: 'rgba(100, 150, 255, 1)',
-                  borderColor: 'white',
-                  borderWidth: 2,
-                }}
-                disabled={playInProgress}
-              >
-                <Container flexDirection="row" alignItems="center" gap={8}>
-                  {playLabel === 'Play' && <Image src={playCircleSvg} width={40} height={40} />}
-                  <Text fontSize={36} color="black" fontWeight="medium">
-                    {playLabel}
-                  </Text>
-                </Container>
-              </Button>
-              <Container
-                flexDirection="row"
-                gap={14}
-                alignItems="center"
-                justifyContent="center"
-                width="100%"
-              >
-                <Button
-                  {...xrButton('reset-min', onResetTeleop)}
-                  variant="default"
-                  width={292}
-                  height={80}
-                  borderRadius={24}
-                  backgroundColor="rgba(220, 220, 220, 0.9)"
-                  hover={{
-                    backgroundColor: 'rgba(100, 150, 255, 1)',
-                    borderColor: 'white',
-                    borderWidth: 2,
-                  }}
-                >
-                  <Container flexDirection="row" alignItems="center" gap={8}>
-                    <Image src={arrowUturnLeftSvg} width={40} height={40} />
-                    <Text fontSize={36} color="black" fontWeight="medium">
-                      Reset
-                    </Text>
-                  </Container>
-                </Button>
-                <Button
-                  {...xrButton('hide-panel-compact', () => setPanelHidden(true))}
-                  variant="default"
-                  width={94}
-                  height={80}
-                  borderRadius={20}
-                  backgroundColor="rgba(70, 75, 90, 0.55)"
-                  hover={{
-                    backgroundColor: 'rgba(90, 95, 115, 0.85)',
-                    borderColor: 'rgba(255, 255, 255, 0.5)',
-                    borderWidth: 2,
-                  }}
-                >
-                  <Text fontSize={26} color="rgba(255, 255, 255, 0.92)" fontWeight="medium">
-                    Hide
-                  </Text>
-                </Button>
-              </Container>
-            </Container>
-          ) : (
-            <Container
-              width={1900}
-              height={980}
-              backgroundColor="rgba(40, 40, 40, 0.85)"
-              borderRadius={20}
-              padding={50}
-              paddingLeft={50}
-              paddingRight={50}
-              alignItems="center"
-              justifyContent="center"
-              flexDirection="row"
-              gap={36}
-            >
-              {/* Left Column - Performance Metrics */}
-              <Container
-                width={520}
-                flexDirection="column"
-                gap={24}
-                alignItems="center"
-                justifyContent="center"
-              >
-                <Container
-                  width="100%"
-                  flexDirection="column"
-                  gap={20}
-                  alignItems="center"
-                  justifyContent="center"
-                  backgroundColor="rgba(20, 20, 20, 0.6)"
-                  borderRadius={20}
-                  padding={36}
-                >
-                  <Text
-                    fontSize={52}
-                    fontWeight="bold"
-                    color="white"
-                    textAlign="center"
-                    marginBottom={4}
-                  >
-                    Performance
-                  </Text>
+  // Runs after the recorder (-1001) and CloudXR (-1000) frame callbacks, before R3F renders.
+  useFrame((_state, dt) => {
+    const panel = panelRef.current;
+    if (!panel) {
+      return;
+    }
+    // three refreshes the XR camera only inside render(); do it now so placement sees this
+    // frame's head pose. Idempotent per frame.
+    if (gl.xr.isPresenting) {
+      gl.xr.updateCamera(camera as Parameters<typeof gl.xr.updateCamera>[0]);
+    }
+    const p = latest.current;
+    if (needsInitialPlacement.current) {
+      // getViewerPose() may be null for the first frame(s) while tracking initializes; placing from
+      // a stale camera and clearing the flag would be permanent, so wait for a real pose.
+      if (hasViewerPose()) {
+        resetRef.current(false);
+        needsInitialPlacement.current = false;
+      }
+    } else if (p.trackHeadset) {
+      const target = worldPositionFromHeadOffset(camera, headOffset.current);
+      panel.root.setPosition(target.x, target.y, target.z);
+      // Log only once the panel has actually moved a visible amount since the last log line.
+      if (
+        !lastLoggedWorld.current ||
+        lastLoggedWorld.current.distanceTo(target) > TRACKING_LOG_EPSILON_M
+      ) {
+        logPanelPose(camera, headOffset.current, target);
+        lastLoggedWorld.current = target.clone();
+      }
+    }
+    touchBridgeRef.current?.sync(); // new hit-test proxies become XR pointer targets
+    inputRef.current?.update(dt);
 
-                  <Container
-                    width={METRIC_SLOT_WIDTH}
-                    height={METRIC_SLOT_HEIGHT}
-                    alignItems="center"
-                    justifyContent="center"
-                  >
-                    <PerformanceCanvasImage
-                      width={METRIC_SLOT_WIDTH}
-                      height={METRIC_SLOT_HEIGHT}
-                      renderFpsText={renderFpsText}
-                      streamingFpsText={streamingFpsText}
-                      poseToRenderText={poseToRenderText}
-                    />
-                  </Container>
-                </Container>
+    // Compact and hidden bodies show no readouts, so skip reading them; a full body refreshes from
+    // the current values the next time it is built.
+    const { minimizeOnPlay: minimize, panelHidden: hidden } = latestView.current;
+    if (!hidden && !(minimize && (p.playInProgress ?? false))) {
+      // Compare raw samples first: an unchanged HUD then allocates no metrics object and reaches
+      // no slot. Samples that changed while the HUD was hidden differ from the last ones sent, so
+      // the first full frame after reopening refreshes them.
+      const sent = sentMetrics.current;
+      const renderFps = p.renderFps?.value ?? null;
+      const poseSendFps = p.poseSendFps?.value ?? null;
+      const streamingFps = p.streamingFps?.value ?? null;
+      const poseToRenderMs = p.poseToRenderMs?.value ?? null;
+      const sessionQuality = p.sessionQuality?.value ?? 0;
+      const recordedFrames = latestRecorder.current.recordedFrameCount;
+      const streamTestText = p.streamTestText?.value ?? '';
+      const streamTestColor = p.streamTestColor?.value ?? '';
+      if (
+        !sent ||
+        !Object.is(renderFps, sent.renderFps) ||
+        !Object.is(poseSendFps, sent.poseSendFps) ||
+        !Object.is(streamingFps, sent.streamingFps) ||
+        !Object.is(poseToRenderMs, sent.poseToRenderMs) ||
+        !Object.is(sessionQuality, sent.sessionQuality) ||
+        !Object.is(recordedFrames, sent.recordedFrames) ||
+        streamTestText !== sent.streamTestText ||
+        streamTestColor !== sent.streamTestColor
+      ) {
+        const next: TeleopMetrics = {
+          renderFps,
+          poseSendFps,
+          streamingFps,
+          poseToRenderMs,
+          sessionQuality,
+          recordedFrames,
+          streamTestText,
+          streamTestColor,
+        };
+        sentMetrics.current = next;
+        panel.setMetrics(next);
+      }
+    }
+    // The notice text comes from signals; touch the panel only when a string actually changed.
+    const title = p.systemNoticeTitleText?.value ?? '';
+    const noticeBody = p.systemNoticeBodyText?.value ?? '';
+    if (title !== shownNotice.current.title || noticeBody !== shownNotice.current.body) {
+      shownNotice.current = { title, body: noticeBody };
+      panel.setState({ notice: { ...currentState().notice, title, body: noticeBody } });
+    }
+  });
 
-                <Container
-                  flexDirection="row"
-                  alignItems="center"
-                  justifyContent="center"
-                  gap={14}
-                  marginTop={20}
-                  cursor="pointer"
-                  {...xrButton('minimize', () => setMinimizeOnPlay(v => !v))}
-                >
-                  <Container
-                    width={48}
-                    height={48}
-                    borderRadius={8}
-                    borderWidth={2}
-                    borderColor="rgba(200, 200, 200, 1)"
-                    backgroundColor="rgba(60, 60, 60, 0.8)"
-                    alignItems="center"
-                    justifyContent="center"
-                    padding={8}
-                  >
-                    {minimizeOnPlay && (
-                      <Container
-                        width="100%"
-                        height="100%"
-                        borderRadius={4}
-                        backgroundColor="rgba(100, 255, 100, 0.95)"
-                      />
-                    )}
-                  </Container>
-                  <Text fontSize={30} color="rgba(220, 220, 220, 1)">
-                    Minimize on play (compact controls)
-                  </Text>
-                </Container>
-
-              </Container>
-
-              {/* Right Column - Controls */}
-              <Container
-                flexGrow={1}
-                flexDirection="column"
-                gap={20}
-                alignItems="center"
-                justifyContent="center"
-              >
-                {/* Title */}
-                <Text fontSize={72} fontWeight="bold" color="white" textAlign="center">
-                  Controls
-                </Text>
-
-                {/* Server Info */}
-                <Container
-                  flexDirection="column"
-                  gap={8}
-                  alignItems="center"
-                  marginTop={4}
-                  marginBottom={4}
-                >
-                  <Text fontSize={38} color="rgba(200, 200, 200, 1)" textAlign="center">
-                    Server: {serverAddress}
-                  </Text>
-                  <Text fontSize={38} color="rgba(200, 200, 200, 1)" textAlign="center">
-                    Status: {sessionStatus}
-                  </Text>
-                </Container>
-
-                {/* Countdown Config Row */}
-                <Container
-                  flexDirection="row"
-                  gap={16}
-                  alignItems="center"
-                  justifyContent="center"
-                  marginTop={12}
-                >
-                  <Text fontSize={36} color="white">
-                    Countdown
-                  </Text>
-                  <Button
-                    {...xrButton('countdown-dec', onCountdownDecrease)}
-                    variant="default"
-                    width={90}
-                    height={90}
-                    borderRadius={45}
-                    backgroundColor="rgba(220, 220, 220, 0.9)"
-                    disabled={countdownDisabled}
-                  >
-                    <Text fontSize={44} color="black" fontWeight="bold">
-                      -
-                    </Text>
-                  </Button>
-                  <Container
-                    width={140}
-                    height={90}
-                    alignItems="center"
-                    justifyContent="center"
-                    backgroundColor="rgba(255,255,255,0.9)"
-                    borderRadius={12}
-                  >
-                    <Text fontSize={48} color="black" fontWeight="bold">
-                      {countdownSeconds}s
-                    </Text>
-                  </Container>
-                  <Button
-                    {...xrButton('countdown-inc', onCountdownIncrease)}
-                    variant="default"
-                    width={90}
-                    height={90}
-                    borderRadius={45}
-                    backgroundColor="rgba(220, 220, 220, 0.9)"
-                    disabled={countdownDisabled}
-                  >
-                    <Text fontSize={44} color="black" fontWeight="bold">
-                      +
-                    </Text>
-                  </Button>
-                </Container>
-
-                {/* Button Grid */}
-                <Container
-                  flexDirection="column"
-                  gap={20}
-                  alignItems="center"
-                  justifyContent="center"
-                  width="100%"
-                  marginTop={16}
-                >
-                  {/* Start/reset row*/}
-                  <Container flexDirection="row" gap={24} justifyContent="center">
-                    <Button
-                      {...xrButton('start', onStartTeleop)}
-                      variant="default"
-                      width={420}
-                      height={100}
-                      borderRadius={32}
-                      backgroundColor="rgba(220, 220, 220, 0.9)"
-                      hover={{
-                        backgroundColor: 'rgba(100, 150, 255, 1)',
-                        borderColor: 'white',
-                        borderWidth: 2,
-                      }}
-                      disabled={playInProgress}
-                    >
-                      <Container flexDirection="row" alignItems="center" gap={10}>
-                        {playLabel === 'Play' && (
-                          <Image src={playCircleSvg} width={50} height={50} />
-                        )}
-                        <Text fontSize={42} color="black" fontWeight="medium">
-                          {playLabel}
-                        </Text>
-                      </Container>
-                    </Button>
-
-                    <Button
-                      {...xrButton('reset', onResetTeleop)}
-                      variant="default"
-                      width={420}
-                      height={100}
-                      borderRadius={32}
-                      backgroundColor="rgba(220, 220, 220, 0.9)"
-                      hover={{
-                        backgroundColor: 'rgba(100, 150, 255, 1)',
-                        borderColor: 'white',
-                        borderWidth: 2,
-                      }}
-                    >
-                      <Container flexDirection="row" alignItems="center" gap={10}>
-                        <Image src={arrowUturnLeftSvg} width={50} height={50} />
-                        <Text fontSize={42} color="black" fontWeight="medium">
-                          Reset
-                        </Text>
-                      </Container>
-                    </Button>
-                  </Container>
-
-                  {/* Bottom Row */}
-                  <Container
-                    flexDirection="row"
-                    justifyContent="center"
-                    alignItems="center"
-                    gap={18}
-                  >
-                    <Button
-                      {...xrButton('disconnect', onDisconnect)}
-                      variant="destructive"
-                      width={320}
-                      height={90}
-                      borderRadius={28}
-                      backgroundColor="rgba(255, 150, 150, 0.9)"
-                      hover={{
-                        backgroundColor: 'rgba(255, 50, 50, 1)',
-                        borderColor: 'white',
-                        borderWidth: 2,
-                      }}
-                    >
-                      <Container flexDirection="row" alignItems="center" gap={10}>
-                        <Image src={arrowLeftStartOnRectangleSvg} width={50} height={50} />
-                        <Text fontSize={38} color="black" fontWeight="medium">
-                          Disconnect
-                        </Text>
-                      </Container>
-                    </Button>
-                    <Button
-                      {...xrButton('hide-panel-full', () => setPanelHidden(true))}
-                      variant="default"
-                      width={100}
-                      height={90}
-                      borderRadius={22}
-                      backgroundColor="rgba(70, 75, 90, 0.55)"
-                      hover={{
-                        backgroundColor: 'rgba(90, 95, 115, 0.88)',
-                        borderColor: 'rgba(255, 255, 255, 0.5)',
-                        borderWidth: 2,
-                      }}
-                    >
-                      <Text fontSize={28} color="rgba(255, 255, 255, 0.92)" fontWeight="medium">
-                        Hide
-                      </Text>
-                    </Button>
-                  </Container>
-                </Container>
-              </Container>
-            </Container>
-          )}
-        </Container>
-      </group>
-    </HandleTarget>
-  );
+  return null;
 }

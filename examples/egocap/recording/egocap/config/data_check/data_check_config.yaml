@@ -1,0 +1,57 @@
+# SPDX-FileCopyrightText: 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Ego Capture capture-QC thresholds: the documented defaults.
+#
+# The backend reads this file once at start (EGOCAP_QC_CONFIG names another one for a site), then applies the
+# `data_check` section of the station file over it; that section has the same shape and may hold any subset of
+# these keys. Every key is optional: one left out keeps the value shown here. An unknown key, a wrong type or a
+# value out of range blocks new recordings until it is fixed.
+#
+# A take is judged once, after it is stopped, from its recorded timestamps and values. Which cameras and pose
+# streams each check reads is not configured here: it follows from what the session records.
+
+guardrails:
+  enabled: true                       # false: no capture check runs and every take records SKIPPED
+  quarantine: true                    # a take marked bad is finalized under _quarantine/, apart from its session
+
+  # Cameras. A failed gate rejects the take and removes its media. The ratio below is asked twice: of the
+  # camera's rate over its own frames (when they span ten frame intervals of the expected rate), and of how
+  # many frames it recorded against how many a take of that length holds, less three intervals (in a take of
+  # thirteen intervals or more). A take too short for both is not judged. Switching the rule off or lowering
+  # the ratio keeps takes whose camera lost frames; the settings view says when a station does.
+  camera_min_fps_enabled: true
+  camera_min_fps_ratio: 0.86          # of each camera's expected rate (51.6 Hz at 60 Hz)
+  camera_frame_parity_enabled: false  # compares frame counts across cameras; a camera that runs a little under
+  camera_frame_parity_max_diff: 50    # its nominal rate fails this on every long take, so it stays off
+
+  # Tracking. A failed gate keeps the take and marks it bad.
+  freeze_enabled: true
+  freeze_seconds: 1.0                 # a pose stream unchanged for this long, judged per stream
+  freeze_eps: 1.0e-6                  # largest per-element change that still counts as unchanged
+  gloves_expected: false              # true where gloves are recorded: their streams are judged and required
+  tracking_gap_seconds: 1.0           # a tracking source with no row for this long
+  tracking_gap_marks_bad: false       # false: a tracking gap is a warning only
+
+  # Warnings and stored measurements. They never decide.
+  max_dropped_frames: 6               # per camera, within any drop_window_s
+  drop_window_s: 2.0
+  flat_seconds: 2.0                   # a pose stream nearly still for this long
+  flat_motion_eps: 1.0e-3
+  zero_pose_eps: 1.0e-4               # a pose block whose largest absolute value is below this is zeroed
+  dead_stream_enabled: true           # a pose stream unchanged for the whole take
+  dead_std_eps: 1.0e-6                # mean per-element deviation over time below this: it never varied
+  dead_frac_identical: 0.95           # or this fraction of rows equal to the first
+
+timestamp:
+  fps_deviation_pct: 10.0             # warning: a camera's average this far above or below its expected rate
+
+duration:
+  default:
+    min_duration_s: 1.0
+    max_duration_s: 600.0
+  marks_bad: false                    # false: a take outside the limits is a warning only
+
+resolution:
+  enabled: true                       # warning: a camera file encoded at another size than declared

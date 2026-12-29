@@ -4,11 +4,14 @@
 // Hand tracking data injection via push devices
 #pragma once
 
+#include <log_bridge/logger.hpp>
 #include <openxr/openxr.h>
 #include <oxr_utils/oxr_session_handles.hpp>
 #include <oxr_utils/oxr_time.hpp>
 
 #include <XR_NVX1_device_interface.h>
+#include <string>
+#include <vector>
 
 namespace plugin_utils
 {
@@ -33,6 +36,9 @@ public:
     HandInjector(HandInjector&&) = delete;
     HandInjector& operator=(HandInjector&&) = delete;
 
+    /** @brief OpenXR extensions the session must enable for push devices. */
+    static std::vector<std::string> get_required_extensions();
+
     /** @brief Push a full set of joint locations. */
     void push(const XrHandJointLocationEXT* joints, XrTime timestamp);
 
@@ -48,6 +54,8 @@ private:
     PFN_xrPushDevicePushHandTrackingNV pfn_push_ = nullptr;
 
     core::XrTimeConverter time_converter_;
+
+    std::shared_ptr<spdlog::logger> logger_ = isaaccapture::Logger::get("isaaccapture.plugins.plugin_utils.HandInjector");
 };
 
 } // namespace plugin_utils

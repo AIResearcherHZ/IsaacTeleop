@@ -22,6 +22,9 @@ builds are fast.
 
 ### Prerequisites
 
+Complete the [source-build prerequisites](https://nvidia.github.io/IsaacCapture/main/development/build_from_source/index.html)
+first, then install the OAK-specific dependencies:
+
 ```bash
 # Install build tools for vcpkg to build libusb (Linux)
 sudo apt install libudev-dev autoconf automake libtool pkg-config
@@ -34,9 +37,13 @@ echo 'export VCPKG_ROOT=~/.vcpkg' >> ~/.bashrc && source ~/.bashrc
 
 ### Configure and Build
 
-```bash
-cd IsaacTeleop
+CMake reads `CMAKE_TOOLCHAIN_FILE` only on a build tree's **first** configure, so an
+existing `build/` has to go — otherwise vcpkg is never picked up and configure fails.
 
+```bash
+cd IsaacCapture
+
+rm -rf build   # required if build/ was configured without CMAKE_TOOLCHAIN_FILE
 cmake -B build -DBUILD_PLUGIN_OAK_CAMERA=ON \
     -DCMAKE_TOOLCHAIN_FILE=$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake
 cmake --build build --target camera_plugin_oak --parallel
@@ -90,32 +97,36 @@ controllers, etc.):
 1. **Plugin** — launch `oak_camera` via PluginManager or `TeleopSession`'s
    `PluginConfig`, passing `--collection-prefix` so the plugin pushes metadata
    via OpenXR `SchemaPusher`.
-2. **Host tracker** — create `FrameMetadataTrackerOak` with the **same**
-   collection prefix and stream list. TeleopSession's DeviceIO layer uses the
-   live tracker implementation to read the pushed tensors and write MCAP
-   channels.
-3. **MCAP config** — add the tracker to both `TeleopSessionConfig.trackers`
-   and `McapRecordingConfig.tracker_names`.
+2. **Host trackers** — create one `FrameMetadataTrackerOak` **per stream**, each
+   with collection id `{collection_prefix}/{StreamName}` using the **same** prefix
+   the plugin was given. TeleopSession's DeviceIO layer uses the live tracker
+   implementation to read the pushed tensors and write MCAP channels.
+3. **MCAP config** — add every tracker to both `TeleopSessionConfig.trackers`
+   and `McapRecordingConfig.tracker_names`, each under its own base name.
 
 ```python
 from pathlib import Path
 
-from isaacteleop.deviceio import FrameMetadataTrackerOak, McapRecordingConfig, StreamType
-from isaacteleop.teleop_session_manager import PluginConfig, TeleopSession, TeleopSessionConfig
+from isaaccapture.deviceio import FrameMetadataTrackerOak, McapRecordingConfig
+from isaaccapture.teleop_session_manager import PluginConfig, TeleopSession, TeleopSessionConfig
 
-PLUGIN_ROOT = Path("build/src/plugins")  # or your installed plugin search path
+PLUGIN_ROOT = Path("install/plugins")  # after a full build and cmake --install build
 COLLECTION_PREFIX = "oak_camera"
-STREAMS = [StreamType.Color, StreamType.MonoLeft]
+STREAM_NAMES = ["Color", "MonoLeft"]
 
-oak_tracker = FrameMetadataTrackerOak(COLLECTION_PREFIX, STREAMS)
+# One tracker per stream, each on the collection the plugin publishes it under.
+oak_trackers = {
+    name: FrameMetadataTrackerOak(f"{COLLECTION_PREFIX}/{name}")
+    for name in STREAM_NAMES
+}
 
 config = TeleopSessionConfig(
     app_name="OakTeleop",
     pipeline=pipeline,  # your retargeting pipeline
-    trackers=[oak_tracker],
+    trackers=list(oak_trackers.values()),
     mcap_config=McapRecordingConfig(
         "recording.mcap",
-        [(oak_tracker, "oak_metadata")],
+        [(tracker, f"oak_metadata_{name.lower()}") for name, tracker in oak_trackers.items()],
     ),
     plugins=[
         PluginConfig(
@@ -136,9 +147,22 @@ with TeleopSession(config) as session:
         session.step()  # metadata is recorded each update
 ```
 
-See also `examples/oxr/python/test_oak_camera.py --mode schema-pusher` for a
-standalone PluginManager + DeviceIOSession example of the same SchemaPusher
-flow.
+The test script `tests/python/xr_runtime/test_oak_camera.py` runs the same
+SchemaPusher flow with PluginManager and DeviceIOSession directly. It loads the
+plugin from `install/plugins`, so it needs a full build and install of the tree
+configured above, not only `camera_plugin_oak`. With `isaaccapture` installed in
+the active environment
+([Build from source, step 4](https://nvidia.github.io/IsaacCapture/main/development/build_from_source/index.html#install-the-isaaccapture-pip-package))
+and the CloudXR service running
+(`python -m isaaccapture.cloudxr.service start --accept-eula`), from the
+repository root:
+
+```bash
+cmake --build build --parallel
+cmake --install build
+source ~/.cloudxr/run/cloudxr.env
+python tests/python/xr_runtime/test_oak_camera.py --mode schema-pusher
+```
 
 ## Configuration
 

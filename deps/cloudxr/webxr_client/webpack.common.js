@@ -25,7 +25,9 @@ const { eagerExceptEmulatorParserRules } = require('./webpack.chunkNames.js');
 
 function git(cmd) {
   try {
-    return execSync(`git ${cmd}`, { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim();
+    return execSync(`git ${cmd}`, { stdio: ['ignore', 'pipe', 'ignore'] })
+      .toString()
+      .trim();
   } catch {
     return '';
   }
@@ -36,10 +38,22 @@ try {
 } catch {}
 // Source of truth for the CloudXR SDK is deps/cloudxr/.env.default's
 // CXR_WEB_SDK_VERSION (also controls which tarball `npm install`
-// consumes); package.json.version is just a local-dev fallback.
-const CLIENT_SDK_VERSION = process.env.SDK_VERSION || require('./package.json').version;
-const CLIENT_GIT_REF = process.env.CLIENT_GIT_REF || git('rev-parse --abbrev-ref HEAD') || 'unknown';
-const CLIENT_GIT_SHA = (process.env.CLIENT_GIT_SHA || git('rev-parse HEAD') || 'unknown').slice(0, 12);
+// consumes). Local builds that don't set SDK_VERSION report the installed SDK's own version;
+// this package's version is not the SDK's.
+function installedSdkVersion() {
+  try {
+    return require('@nvidia/cloudxr/package.json').version;
+  } catch {
+    return 'unknown';
+  }
+}
+const CLIENT_SDK_VERSION = process.env.SDK_VERSION || installedSdkVersion();
+const CLIENT_GIT_REF =
+  process.env.CLIENT_GIT_REF || git('rev-parse --abbrev-ref HEAD') || 'unknown';
+const CLIENT_GIT_SHA = (process.env.CLIENT_GIT_SHA || git('rev-parse HEAD') || 'unknown').slice(
+  0,
+  12
+);
 const CLIENT_BUILD_TIME = new Date().toISOString();
 
 // WebXR input profile assets are used by default when @webxr-input-profiles/assets is installed.
@@ -59,6 +73,8 @@ if (useLocalWebxrAssets) {
   }
 }
 
+const GOOEYXR_SRC = path.resolve(__dirname, 'gooeyxr/src');
+
 module.exports = {
   entry: {
     main: ['./src/index.tsx'],
@@ -77,6 +93,30 @@ module.exports = {
     rules: [
       ...eagerExceptEmulatorParserRules,
       {
+        test: /[\\/]helpers[\\/]LoadIWER\.ts$/,
+        loader: 'ts-loader',
+        options: {
+          instance: 'iwer-loader',
+          transpileOnly: true,
+          // Preserve import() so the emulator stays in its lazy chunk.
+          compilerOptions: { module: 'ESNext' },
+        },
+      },
+      {
+        // Vendored GooeyXR source: ES modules (import.meta.url) and ES2022, unlike the
+        // client's CommonJS/ES2020 settings.
+        test: /\.tsx?$/,
+        include: GOOEYXR_SRC,
+        use: {
+          loader: 'ts-loader',
+          options: {
+            instance: 'gooeyxr-loader',
+            transpileOnly: true,
+            compilerOptions: { module: 'ESNext', target: 'ES2022' },
+          },
+        },
+      },
+      {
         test: /\.tsx?$/,
         use: {
           loader: 'ts-loader',
@@ -85,7 +125,19 @@ module.exports = {
             transpileOnly: true,
           },
         },
-        exclude: /node_modules/,
+        exclude: [/node_modules/, /[\\/]helpers[\\/]LoadIWER\.ts$/, GOOEYXR_SRC],
+      },
+      // The panel loads only the Regular face, inlined into bundle.js: host-client sync copies
+      // just the bundle files, so a separate font file would 404. The heavier faces are never
+      // requested and are not emitted.
+      {
+        test: /fontAssets[\\/]Inter-Regular\.ttf$/,
+        type: 'asset/inline',
+      },
+      {
+        test: /fontAssets[\\/]Inter-(Medium|Bold)\.ttf$/,
+        type: 'asset/resource',
+        generator: { emit: false },
       },
       {
         test: /\.css$/,
@@ -101,6 +153,8 @@ module.exports = {
   // Resolve configuration for module resolution
   resolve: {
     extensions: ['.tsx', '.ts', '.js'],
+    // The vendored runtime imports its TypeScript files with explicit .js specifiers.
+    extensionAlias: { '.js': ['.ts', '.tsx', '.js'] },
     alias: {
       // @helpers can be used instead of relative paths to the helpers directory
       '@helpers': path.resolve(__dirname, './helpers'),

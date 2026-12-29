@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 # Test container for Isaac Teleop tests (Python and native C++)
@@ -19,20 +19,20 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 
 # Install uv for fast Python package management
-COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
+COPY --from=ghcr.io/astral-sh/uv:0.13.13 /uv /usr/local/bin/uv
 
 # Copy the install directory (contains wheels, libs, native test binaries, etc.)
 COPY install/ /app/install/
 
 # Copy test files
-COPY examples/oxr/python/ /app/tests/
+COPY tests/python/xr_runtime/ /app/tests/
 
-# Install Python dependencies using uv
+# Keep the exact CI wheel and its transition dependency available in one install.
 WORKDIR /app/tests
 RUN uv venv --python $PYTHON_VERSION /app/venv && \
     . /app/venv/bin/activate && \
-    uv pip install --find-links=/app/install/wheels --no-index --no-deps --no-cache-dir 'isaacteleop' && \
-    uv pip install isaacteleop
+    uv pip install --find-links=/app/install/wheels --no-cache-dir \
+        /app/install/wheels/isaaccapture-*.whl
 
 # Set environment variables
 ENV PATH="/app/venv/bin:$PATH"

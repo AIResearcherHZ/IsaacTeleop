@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 """Generate Python stub file (.pyi) for a single Isaac Teleop pybind11 module.
@@ -6,28 +6,34 @@
 This script uses pybind11-stubgen's Python API to generate type stubs for IDE intellisense.
 
 Usage:
-    python generate_stubs.py <module_name> <package_dir>
+    python generate_stubs.py <module_name> <import_dir> <output_dir>
 
 Example:
-    python generate_stubs.py isaacteleop.deviceio._deviceio /path/to/python_package
+    python generate_stubs.py isaaccapture.deviceio._deviceio build/python_package/Release build/generated/stubs
 """
 
 import sys
+import traceback
 from pathlib import Path
 
 
-def generate_stub(module_name: str, package_dir: Path) -> bool:
-    """Generate stub file for a single pybind11 module.
+def _err(message: str) -> None:
+    """Report a failure on stderr.
 
-    Args:
-        module_name: Fully qualified module name (e.g., "isaacteleop.deviceio._deviceio")
-        package_dir: Path to the python_package directory containing isaacteleop.
-
-    Returns:
-        True if successful, False otherwise.
+    Diagnostics go to stderr so they stay adjacent to each other: stdout is
+    block-buffered under a pipe (as in a CMake custom command), which otherwise
+    strands related lines dozens apart in the build log.
     """
-    # Add package_dir to sys.path so pybind11-stubgen can import the module
-    sys.path.insert(0, str(package_dir))
+    print(message, file=sys.stderr)
+
+
+def generate_stub(module_name: str, import_dir: Path, output_dir: Path) -> bool:
+    """Generate stubs for a fully qualified module imported from the staged package.
+
+    Keep output_dir outside staging to preserve a traceable build-tree origin.
+    Return whether generation succeeded.
+    """
+    sys.path.insert(0, str(import_dir))
 
     try:
         from pybind11_stubgen import (
@@ -39,8 +45,8 @@ def generate_stub(module_name: str, package_dir: Path) -> bool:
             to_output_and_subdir,
         )
     except ImportError:
-        print("Error: pybind11-stubgen not installed")
-        print("This script should be run via: uv run --with pybind11-stubgen")
+        _err("Error: pybind11-stubgen not installed")
+        _err("This script should be run via: uv run --with pybind11-stubgen")
         return False
 
     print(f"Generating stubs for {module_name}...")
@@ -48,7 +54,7 @@ def generate_stub(module_name: str, package_dir: Path) -> bool:
     # Configure stubgen using the proper API
     args = CLIArgs(
         module_name=module_name,
-        output_dir=str(package_dir),
+        output_dir=str(output_dir),
         root_suffix="",
         ignore_invalid_expressions=None,
         ignore_invalid_identifiers=None,
@@ -90,30 +96,37 @@ def generate_stub(module_name: str, package_dir: Path) -> bool:
         return True
 
     except Exception as e:
-        print(f"Error: stubgen failed for {module_name}: {e}")
+        # Headline the failure, then print the whole chain. str(e) alone is not
+        # enough: importing a pybind11 module runs PYBIND11_MODULE's init, which
+        # re-raises any failure as a bare "ImportError: initialization failed"
+        # and hangs the real cause off __cause__.
+        _err(f"Error: stubgen failed for {module_name}: {e}\n{traceback.format_exc()}")
         return False
 
 
 def main() -> int:
     """Main entry point."""
-    if len(sys.argv) != 3:
-        print(f"Usage: {sys.argv[0]} <module_name> <package_dir>")
-        print(
-            f"Example: {sys.argv[0]} isaacteleop.deviceio._deviceio /path/to/python_package"
+    if len(sys.argv) != 4:
+        _err(f"Usage: {sys.argv[0]} <module_name> <import_dir> <output_dir>")
+        _err(
+            f"Example: {sys.argv[0]} isaaccapture.deviceio._deviceio "
+            "build/python_package/Release build/generated/stubs"
         )
         return 1
 
     module_name = sys.argv[1]
-    package_dir = Path(sys.argv[2]).resolve()
+    import_dir = Path(sys.argv[2]).resolve()
+    output_dir = Path(sys.argv[3]).resolve()
 
-    if not package_dir.exists():
-        print(f"Error: Package directory does not exist: {package_dir}")
+    if not import_dir.exists():
+        _err(f"Error: Import directory does not exist: {import_dir}")
         return 1
+    output_dir.mkdir(parents=True, exist_ok=True)
 
-    if generate_stub(module_name, package_dir):
+    if generate_stub(module_name, import_dir, output_dir):
         return 0
     else:
-        print("Stub generation failed.")
+        _err("Stub generation failed.")
         return 1
 
 

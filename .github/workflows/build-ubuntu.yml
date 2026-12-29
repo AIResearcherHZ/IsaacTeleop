@@ -15,17 +15,41 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+env:
+  # Shared apt build dependencies. Each job installs these plus its own extras
+  # (ccache, clang-format, the OAK camera autotools chain). libmagic1: see
+  # scripts/sbom/pyproject.toml.
+  CORE_APT_DEPS: build-essential cmake glslang-tools libegl-dev libmagic1 libvulkan-dev libwayland-dev libx11-dev libxcursor-dev libxext-dev libxi-dev libxinerama-dev libxkbcommon-dev libxrandr-dev patchelf pkg-config wayland-protocols
+  # Pin vcpkg to an immutable commit for reproducible, supply-chain-stable CI
+  # instead of tracking its moving default branch. Port versions are fixed by the
+  # consuming manifest's builtin-baseline (e.g. DepthAI's vcpkg.json), so this
+  # commit only needs to be recent enough to contain that baseline. Update the
+  # commit and its release-date comment together.
+  VCPKG_COMMIT: d015e31e90838a4c9dfa3eed45979bc70d9357fc  # 2026.05.25
+  # Keep capability settings and guidance in workflow env (1 disables, 0 enables).
+  # Infrastructure defaults follow the canonical repository ID across renames.
+  # Wheel publishing requires GPU validation, including on release tags.
+  NO_GPU_TESTS: ${{ github.repository_id == '1092046207' && '0' || '1' }}
+  # Self-hosted ARM GPU runners run on pushes only, not in pull requests.
+  NO_GPU_ARM: ${{ github.event_name == 'push' && '0' || '1' }}
+  NO_WHEEL_PUBLISH: ${{ github.repository_id == '1092046207' && '0' || '1' }}
+  # Only pushes to main save ccache; PRs and release branches restore main's latest
+  # and leave the repository's cache quota to it.
+  CCACHE_SAVE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+
 jobs:
   build-ubuntu:
     # Pin to 22.04 so the wheel is built with GCC 11's libstdc++. The resulting wheel
     # then runs on both Ubuntu 22.04 and 24.04 (24.04's libstdc++ is backward compatible).
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-22.04-arm' || 'ubuntu-22.04' }}
+    permissions:
+      contents: read
 
     strategy:
       fail-fast: ${{ github.event_name == 'pull_request' }}
       matrix:
         build_type: ["Debug", "Release"]
-        python_version: ['3.10', '3.11', '3.12', '3.13']
+        python_version: ['3.11', '3.12', '3.13']
         arch: ['x64', 'arm64']
 
     steps:
@@ -33,6 +57,17 @@ jobs:
       uses: actions/checkout@v6
       with:
         fetch-depth: 0 # Full history for accurate git describe
+        lfs: true
+
+    # Artifacts are stamped with this, so it has to be a property of the commit
+    # and not of when a job happened to run.
+    - name: Pin the build clock to the commit
+      run: echo "SOURCE_DATE_EPOCH=$(git log -1 --pretty=%ct)" >> "$GITHUB_ENV"
+
+    # One build directory per job; later steps (ctest, coverage, test packaging,
+    # install) all refer to it through BUILD_DIR.
+    - name: Resolve build directory
+      run: echo "BUILD_DIR=build" >> "$GITHUB_ENV"
 
     - name: Install uv
       uses: ./.github/actions/setup-uv
@@ -40,15 +75,15 @@ jobs:
     - name: Install Apt dependencies
       run: |
         sudo apt-get update
-        sudo apt-get install -y build-essential cmake libx11-dev clang-format-14 ccache libvulkan-dev glslang-tools \
-          libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libxext-dev libxkbcommon-dev \
-          libwayland-dev wayland-protocols autoconf automake libtool pkg-config libudev-dev
+        sudo apt-get install -y $CORE_APT_DEPS \
+          ccache clang-format-14 \
+          autoconf automake libtool libudev-dev
 
-    - name: Install patchelf (Release only)
-      if: ${{ matrix.build_type == 'Release' }}
+    - name: Install coverage tooling
+      if: ${{ matrix.build_type == 'Debug' && matrix.python_version == '3.11' && matrix.arch == 'x64' }}
       run: |
         sudo apt-get update
-        sudo apt-get install -y patchelf
+        sudo apt-get install -y gcovr
 
     # CUDA toolkit needed at link time for viz_core (device_image
     # links libcudart). The wheel itself excludes libcuda.so.1 via
@@ -60,24 +95,6 @@ jobs:
     - name: Setup CloudXR SDK
       id: cloudxr-sdk
       uses: ./.github/actions/setup-cloudxr-sdk
-      with:
-        ngc-api-key: ${{ secrets.NGC_TELEOP_CORE_GITHUB_SERVICE_KEY }}
-
-    # robotic_grounding source bundle for the [grounding] extra (Sharpa retargeter).
-    # Disabled on release branches (and PRs targeting them) to keep release
-    # artifacts free of V2D source: V2D is private/pre-release and shouldn't
-    # ship with anything stamped as a release. Also no-ops on forks that
-    # lack V2D_RETARGETER_TOKEN. In every disabled case the wheel build skips
-    # bundling robotic_grounding/, and Sharpa tests skip via the
-    # _HAS_PINOCCHIO guard. Must run BEFORE `Configure CMake` so the wheel
-    # staging step in src/core/python/CMakeLists.txt picks up
-    # deps/v2d/src/robotic_grounding/.
-    - name: Setup robotic_grounding source bundle
-      id: setup-v2d-src
-      if: ${{ !startsWith(github.ref_name, 'release/') && !startsWith(github.base_ref, 'release/') }}
-      uses: ./.github/actions/setup-v2d-src
-      with:
-        github-token: ${{ secrets.V2D_RETARGETER_TOKEN }}
 
     # vcpkg - required when BUILD_PLUGIN_OAK_CAMERA=ON for DepthAI v3.x deps
     - name: Cache vcpkg
@@ -85,24 +102,27 @@ jobs:
       with:
         path: |
           ~/vcpkg
-          build/vcpkg_installed
-        key: vcpkg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('cmake/DepthAIVcpkgManifest.cmake') }}
+          ${{ env.BUILD_DIR }}/vcpkg_installed
+        key: vcpkg-${{ runner.os }}-${{ runner.arch }}-${{ env.VCPKG_COMMIT }}-${{ hashFiles('cmake/DepthAIVcpkgManifest.cmake') }}
         restore-keys: |
-          vcpkg-${{ runner.os }}-${{ runner.arch }}-
+          vcpkg-${{ runner.os }}-${{ runner.arch }}-${{ env.VCPKG_COMMIT }}-
 
     - name: Setup vcpkg
       run: |
         if [ ! -f ~/vcpkg/vcpkg ]; then
           git clone https://github.com/microsoft/vcpkg ~/vcpkg
+          git -C ~/vcpkg checkout --detach "$VCPKG_COMMIT"
           ~/vcpkg/bootstrap-vcpkg.sh -disableMetrics
         fi
         echo "VCPKG_ROOT=$HOME/vcpkg" >> $GITHUB_ENV
 
-    - name: Cache ccache
-      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+    # Keyed per commit so main's cache rolls forward instead of freezing at its first save.
+    - name: Restore ccache
+      id: ccache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
       with:
         path: ~/.cache/ccache
-        key: ccache-${{ runner.os }}-${{ runner.arch }}-${{ matrix.build_type }}-py${{ matrix.python_version }}-${{ hashFiles('**/CMakeLists.txt') }}
+        key: ccache-${{ runner.os }}-${{ runner.arch }}-${{ matrix.build_type }}-py${{ matrix.python_version }}-${{ github.sha }}
         restore-keys: |
           ccache-${{ runner.os }}-${{ runner.arch }}-${{ matrix.build_type }}-py${{ matrix.python_version }}-
 
@@ -111,27 +131,154 @@ jobs:
         ccache --version
         ccache --show-config
 
+    # The stats live in the cache directory, so zero them or they accumulate every
+    # earlier run's counts. CCACHE_SINCE dates the eviction before the save.
+    - name: Reset ccache stats
+      run: |
+        ccache --zero-stats
+        echo "CCACHE_SINCE=$(date +%s)" >> "$GITHUB_ENV"
+
+    # depthai-core downloads the device/bootloader *.fwp blobs into its build
+    # tree at configure time, once per matrix entry; artifacts.luxonis.com fails
+    # often enough to redden unrelated PRs. Its DownloadAndChecksum skips any
+    # file already on disk, so a restored resources/ makes the fetch a no-op.
+    # Keyed on the DEPTHAI_COMMIT pin, which selects the firmware version.
+    # Split restore/save on purpose: the combined action also saves on a failed
+    # job, and CMake's file(DOWNLOAD) leaves a truncated file behind on error —
+    # that would be cached and then pass the "already downloaded" check forever.
+    - name: Restore DepthAI device resources
+      id: depthai-resources
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+      with:
+        path: ${{ env.BUILD_DIR }}/_deps/depthai-build/resources
+        key: depthai-resources-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('cmake/DepthAIVcpkgManifest.cmake') }}
+
     - name: Configure CMake
       run: |
-        cmake -B build \
-          -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
+        coverage_args=()
+        if [[ "${{ matrix.build_type }}" == "Debug" && "${{ matrix.python_version }}" == "3.11" && "${{ matrix.arch }}" == "x64" ]]; then
+          coverage_args=(
+            -DCMAKE_C_FLAGS="--coverage -O0 -g"
+            -DCMAKE_CXX_FLAGS="--coverage -O0 -g"
+            -DCMAKE_EXE_LINKER_FLAGS="--coverage"
+            -DCMAKE_SHARED_LINKER_FLAGS="--coverage"
+            -DCMAKE_MODULE_LINKER_FLAGS="--coverage"
+          )
+        fi
+
+        cmake -B "${BUILD_DIR}" \
           -DISAAC_TELEOP_PYTHON_VERSION=${{ matrix.python_version }} \
+          -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
           -DCMAKE_C_COMPILER_LAUNCHER=ccache \
           -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
           -DBUILD_PLUGIN_OAK_CAMERA=ON \
           -DBUILD_VIZ=ON \
+          -DBUILD_OVXR_CAMERA_QUADS=ON \
           -DENABLE_CLOUDXR_BUNDLE_CHECK=ON \
-          -DBUNDLE_ROBOTIC_GROUNDING=${{ steps.setup-v2d-src.outputs.bundled || 'false' }} \
-          -DCMAKE_TOOLCHAIN_FILE=${{ env.VCPKG_ROOT }}/scripts/buildsystems/vcpkg.cmake
+          -DCMAKE_TOOLCHAIN_FILE=${{ env.VCPKG_ROOT }}/scripts/buildsystems/vcpkg.cmake \
+          "${coverage_args[@]}"
+
+    # Configure succeeded, so every *.fwp downloaded and checksummed cleanly.
+    - name: Save DepthAI device resources
+      if: steps.depthai-resources.outputs.cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+      with:
+        path: ${{ env.BUILD_DIR }}/_deps/depthai-build/resources
+        key: ${{ steps.depthai-resources.outputs.cache-primary-key }}
 
     - name: Build
-      run: cmake --build build --parallel 4
+      run: cmake --build "${BUILD_DIR}" --parallel "$(nproc)"
+
+    # Keep driver-free codec and TCP checks independent of optional backend jobs.
+    - name: Compile media codecs and TCP plugins
+      if: ${{ matrix.build_type == 'Release' && matrix.python_version == '3.11' && matrix.arch == 'x64' }}
+      run: |
+        set -euo pipefail
+        cmake -S . -B build-media-ci \
+          -DCMAKE_BUILD_TYPE=Release -DISAAC_TELEOP_PYTHON_VERSION=3.11 \
+          -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+          -DBUILD_VIZ=OFF -DBUILD_EXAMPLES=OFF -DBUILD_TESTING=ON \
+          -DBUILD_PYTHON_BINDINGS=OFF -DENABLE_CLOUDXR_BUNDLE_CHECK=OFF \
+          -DBUILD_PLUGINS=ON -DBUILD_PLUGIN_MEDIA_BRIDGE_SENDER=ON \
+          -DBUILD_PLUGIN_MEDIA_BRIDGE_RECEIVER=ON \
+          -DMEDIA_CODEC_ENCODER_BACKEND=NVENC -DMEDIA_CODEC_DECODER_BACKEND=NVDEC
+        cmake --build build-media-ci --parallel "$(nproc)" \
+          --target media_codec media_codec_tests media_codec_wait_tests media_bridge_sender \
+          media_bridge_receiver media_bridge_receiver_test media_bridge_settings_test
+        ctest --test-dir build-media-ci --output-on-failure -R "^(media_codec_wait|media_bridge_settings)$"
 
     - name: ccache stats
-      run: ccache --show-stats
+      run: |
+        ccache --show-stats
+        ccache --print-stats | awk '$2 != 0'
+
+    # Hits refresh an entry's mtime, so evicting everything older than this job keeps
+    # exactly what this build used and stops the rolling cache from growing.
+    - name: Trim ccache
+      if: ${{ env.CCACHE_SAVE == 'true' }}
+      run: ccache --evict-older-than "$(( $(date +%s) - CCACHE_SINCE ))s"
+
+    - name: Save ccache
+      if: ${{ env.CCACHE_SAVE == 'true' }}
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+      with:
+        path: ~/.cache/ccache
+        key: ${{ steps.ccache.outputs.cache-primary-key }}
 
     - name: Run All Tests
-      run: ctest --test-dir build --output-on-failure --parallel
+      env:
+        WUJI_TELEMETRY_DISABLE: "1"
+      run: ctest --test-dir "${BUILD_DIR}" --output-on-failure --parallel
+
+    - name: Generate coverage report
+      if: ${{ matrix.build_type == 'Debug' && matrix.python_version == '3.11' && matrix.arch == 'x64' }}
+      run: |
+        set -euo pipefail
+        mkdir -p coverage/html
+
+        gcovr_args=(
+          --root "${GITHUB_WORKSPACE}"
+          --object-directory "${BUILD_DIR}/src"
+          # CMake compiler-id probes are not test targets and produce noisy gcov warnings.
+          --gcov-exclude "${BUILD_DIR}/CMakeFiles/.*/CompilerId.*/.*"
+          --exclude-directories "${BUILD_DIR}/CMakeFiles"
+          --filter "src/"
+          --exclude "tests/.*"
+        )
+
+        gcovr "${gcovr_args[@]}" --txt --output coverage/summary.txt --print-summary | tee coverage/totals.txt
+        gcovr "${gcovr_args[@]}" --xml-pretty --output coverage/cobertura.xml
+        gcovr "${gcovr_args[@]}" --html-details --output coverage/html/index.html
+
+    - name: Publish coverage summary
+      if: ${{ matrix.build_type == 'Debug' && matrix.python_version == '3.11' && matrix.arch == 'x64' }}
+      run: |
+        set -euo pipefail
+        {
+          echo "## CTest coverage"
+          echo
+          echo "Native coverage was generated from the existing Ubuntu Debug x64 Python 3.11 CTest matrix entry."
+          echo
+          echo "### Totals"
+          echo '```'
+          cat coverage/totals.txt
+          echo '```'
+          echo
+          echo "Download the \`isaacteleop-coverage-ubuntu-debug\` artifact for the HTML report and \`coverage/cobertura.xml\`."
+        } >> "${GITHUB_STEP_SUMMARY}"
+
+    - name: Upload coverage artifact
+      if: ${{ matrix.build_type == 'Debug' && matrix.python_version == '3.11' && matrix.arch == 'x64' }}
+      uses: actions/upload-artifact@v6
+      with:
+        name: isaacteleop-coverage-ubuntu-debug
+        path: |
+          coverage/summary.txt
+          coverage/totals.txt
+          coverage/cobertura.xml
+          coverage/html
+        if-no-files-found: error
+        retention-days: 14
 
     - name: Package viz test binaries (Release, py3.11 only)
       # GPU [gpu]-tagged tests run separately on a self-hosted GPU runner
@@ -144,10 +291,10 @@ jobs:
         mkdir -p viz-tests-pkg
         # Glob all viz_*_tests executables (covers viz_core_tests today, and
         # viz_layers_tests / viz_session_tests / viz_xr_tests as they ship).
-        find build/src/viz -name 'viz_*_tests' -type f -executable \
+        find "${BUILD_DIR}/tests/cpp/viz" -name 'viz_*_tests' -type f -executable \
           -exec cp -v {} viz-tests-pkg/ \;
         if ! ls viz-tests-pkg/viz_*_tests >/dev/null 2>&1; then
-          echo "No viz test binaries found under build/src/viz/"
+          echo "No viz test binaries found under ${BUILD_DIR}/tests/cpp/viz/"
           exit 1
         fi
         tar -cvzf viz-tests.tar.gz -C viz-tests-pkg .
@@ -159,11 +306,37 @@ jobs:
         name: viz-tests-${{ matrix.arch }}
         path: viz-tests.tar.gz
         if-no-files-found: error
-        retention-days: 1
+        retention-days: 7
+
+    - name: Package camera test binaries (Release, py3.11, x64 only)
+      # The camera's [gpu]-tagged tests skip on this runner as well and run in the
+      # test-viz-gpu job, on x64. The plugin and the bench tool go with them: the tests
+      # that read a camera from another process start those, and find them beside
+      # themselves.
+      if: ${{ matrix.build_type == 'Release' && matrix.python_version == '3.11' && matrix.arch == 'x64' }}
+      run: |
+        set -euo pipefail
+        mkdir -p camera-tests-pkg
+        for binary in tests/cpp/core/camera/camera_tests \
+                      tests/cpp/plugins/camera_synthetic/camera_synthetic_tests \
+                      src/plugins/camera_synthetic/app/camera_synthetic_plugin \
+                      src/plugins/camera_synthetic/tools/camera_bench; do
+          cp -v "${BUILD_DIR}/${binary}" camera-tests-pkg/
+        done
+        tar -cvzf camera-tests.tar.gz -C camera-tests-pkg .
+
+    - name: Upload camera test binaries (Release, py3.11, x64 only)
+      if: ${{ matrix.build_type == 'Release' && matrix.python_version == '3.11' && matrix.arch == 'x64' }}
+      uses: actions/upload-artifact@v6
+      with:
+        name: camera-tests-${{ matrix.arch }}
+        path: camera-tests.tar.gz
+        if-no-files-found: error
+        retention-days: 7
 
     - name: Install (Release only)
       if: matrix.build_type == 'Release'
-      run: cmake --install build
+      run: cmake --install "${BUILD_DIR}"
 
     - name: Repair wheel tags with auditwheel (Release only)
       if: matrix.build_type == 'Release'
@@ -190,6 +363,65 @@ jobs:
         mv install/wheels-repaired/*.whl install/wheels/
         rmdir install/wheels-repaired || true
 
+    # Run after auditwheel and before upload so evidence describes the repaired bytes.
+    - name: Package licenses and contents SBOM into wheels (Release only)
+      if: matrix.build_type == 'Release'
+      run: |
+        set -euo pipefail
+        shopt -s nullglob
+        args=()
+        for wheel in install/wheels/*.whl; do args+=(--wheel "${wheel}"); done
+        if (( ${#args[@]} == 0 )); then
+          echo "No wheels to describe"
+          exit 1
+        fi
+        uv run --project scripts/sbom --python ${{ matrix.python_version }} \
+          isaaccapture-sbom build \
+          --build-dir "${BUILD_DIR}" "${args[@]}" --out-dir sbom
+
+    - name: Check wheel SBOMs (Release only)
+      if: matrix.build_type == 'Release'
+      run: |
+        set -euo pipefail
+        shopt -s nullglob
+        for wheel in install/wheels/*.whl; do
+          stem="$(basename "${wheel}" .whl)"
+          uv run --project scripts/sbom --python ${{ matrix.python_version }} \
+            isaaccapture-sbom check --wheel "${wheel}" \
+            --manifest sbom/manifest.json \
+            --build-evidence "sbom/${stem}.build-evidence.json"
+        done
+        for document in sbom/*.spdx.json; do
+          uv run --project scripts/sbom --python ${{ matrix.python_version }} \
+            --extra dev pyspdxtools -i "${document}"
+        done
+
+    - name: Install and import the finished wheel (Release only)
+      if: matrix.build_type == 'Release'
+      run: |
+        set -euo pipefail
+        shopt -s nullglob
+        wheels=(install/wheels/*.whl)
+        uv venv --python ${{ matrix.python_version }} .venv-wheel-check
+        uv pip install --python .venv-wheel-check "${wheels[@]}"
+        .venv-wheel-check/bin/python -c "import isaaccapture; print('imported', isaaccapture.__version__)"
+        # Exercise standalone verification without build evidence or a manifest.
+        for wheel in "${wheels[@]}"; do
+          uv run --project scripts/sbom --python ${{ matrix.python_version }} \
+            isaaccapture-sbom check --wheel "${wheel}"
+        done
+
+    - name: Verify camera support in release wheel artifacts
+      if: matrix.build_type == 'Release'
+      run: |
+        set -euo pipefail
+        shopt -s nullglob
+        wheels=(install/wheels/isaaccapture-*.whl)
+        [[ "${#wheels[@]}" -gt 0 ]] || { echo "No Isaac Capture wheels found"; exit 1; }
+        for wheel in "${wheels[@]}"; do
+          python3 scripts/check_camera_quad_wheel.py "${wheel}" --camera-quads
+        done
+
     - name: Create tarball to preserve permissions
       if: matrix.build_type == 'Release'
       run: tar -cvf isaacteleop-install.tar -C install .
@@ -200,7 +432,7 @@ jobs:
       with:
         name: isaacteleop-install-release-${{ matrix.arch }}-py${{ matrix.python_version }}
         path: isaacteleop-install.tar
-        retention-days: 1
+        retention-days: 7
     - name: Upload wheel artifacts
       if: matrix.build_type == 'Release'
       uses: actions/upload-artifact@v6
@@ -208,7 +440,263 @@ jobs:
         name: isaacteleop-wheels-${{ matrix.arch }}-py${{ matrix.python_version }}
         path: install/wheels/*.whl
         if-no-files-found: error
-        retention-days: 1
+        retention-days: 7
+
+    - name: Upload wheel SBOM sidecars
+      if: matrix.build_type == 'Release'
+      uses: actions/upload-artifact@v6
+      with:
+        name: isaaccapture-sbom-${{ matrix.arch }}-py${{ matrix.python_version }}
+        path: sbom/
+        if-no-files-found: error
+        retention-days: 7
+
+  # The SBOM collector's tests need only a configured tree, so they run beside
+  # the product build; wheel-gate waits on them.
+  test-sbom-collector:
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-22.04-arm' || 'ubuntu-22.04' }}
+    permissions:
+      contents: read
+    timeout-minutes: 20
+    strategy:
+      fail-fast: ${{ github.event_name == 'pull_request' }}
+      matrix:
+        arch: ['x64', 'arm64']
+    env:
+      BUILD_DIR: build
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v6
+      with:
+        fetch-depth: 0  # configure derives the version from history
+        persist-credentials: false
+
+    - name: Install uv
+      uses: ./.github/actions/setup-uv
+
+    - name: Install Apt dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y $CORE_APT_DEPS
+
+    # BUILD_TESTING=ON: a test target links a static library the project builds,
+    # which the codemodel test looks for.
+    - name: Configure CMake
+      run: |
+        cmake -B "${BUILD_DIR}" \
+          -DCMAKE_BUILD_TYPE=Release \
+          -DBUILD_PLUGINS=OFF \
+          -DBUILD_EXAMPLES=OFF \
+          -DBUILD_VIZ=OFF \
+          -DBUILD_PYTHON_BINDINGS=OFF \
+          -DENABLE_CLANG_FORMAT_CHECK=OFF \
+          -DBUILD_TESTING=ON
+
+    # Pythons: build-ubuntu's python_version matrix; keep the two lists in step.
+    # The named build makes missing inputs fail the tests rather than skip them.
+    - name: Test the SBOM collector
+      env:
+        ISAACCAPTURE_SBOM_BUILD_DIR: ${{ env.BUILD_DIR }}
+      run: |
+        set -uo pipefail
+        failed=()
+        for python in 3.11 3.12 3.13; do
+          uv run --project scripts/sbom --python "${python}" \
+            --extra dev pytest scripts/sbom/tests || failed+=("${python}")
+        done
+        if (( ${#failed[@]} )); then
+          echo "::error::SBOM collector tests failed under Python ${failed[*]}"
+          exit 1
+        fi
+
+  # BUILD_PLUGIN_POSE_PROVIDER is off by default, so build-ubuntu and the wheel leave
+  # Pose Provider out. This job turns it on in a build of its own, builds it with the
+  # stub engine and runs its tests.
+  test-pose-provider:
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-22.04-arm' || 'ubuntu-22.04' }}
+    permissions:
+      contents: read
+    timeout-minutes: 30
+    strategy:
+      fail-fast: ${{ github.event_name == 'pull_request' }}
+      matrix:
+        arch: ['x64', 'arm64']
+    env:
+      BUILD_DIR: build
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v6
+      with:
+        fetch-depth: 0  # configure derives the version from history
+        persist-credentials: false
+
+    - name: Install uv
+      uses: ./.github/actions/setup-uv
+
+    - name: Install Apt dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y $CORE_APT_DEPS
+
+    - name: Configure CMake
+      run: |
+        cmake -B "${BUILD_DIR}" \
+          -DCMAKE_BUILD_TYPE=Release \
+          -DBUILD_PLUGIN_POSE_PROVIDER=ON \
+          -DBUILD_EXAMPLES=OFF \
+          -DBUILD_VIZ=OFF \
+          -DBUILD_PYTHON_BINDINGS=OFF \
+          -DENABLE_CLANG_FORMAT_CHECK=OFF
+
+    - name: Build
+      run: |
+        cmake --build "${BUILD_DIR}" --parallel "$(nproc)" \
+          --target pose_provider_plugin pose_provider_tests
+
+    - name: Run Pose Provider tests
+      run: ctest --test-dir "${BUILD_DIR}" -L pose_provider --no-tests=error --output-on-failure
+
+  pip-editable-install:
+    # Validates the scikit-build-core (PEP 517/660) from-source install path added
+    # for issue #735: an sdist build and `pip install -e .` over the root
+    # pyproject.toml, which drives the same top-level CMake build as build-ubuntu.
+    # This guards the standards-based path so it does not rot. Single config
+    # (x64 / Python 3.11 / Release) is sufficient -- the backend just wraps CMake,
+    # already matrix-tested above. No CUDA/Vulkan here, so BUILD_VIZ stays auto-OFF.
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v6
+      with:
+        # Full history: the version is the number of commits since VERSION
+        # last changed, and on a tag build CMake compares that against the
+        # tag. A shallow clone counts 0, so every release tag mismatches.
+        fetch-depth: 0
+        persist-credentials: false
+        lfs: true
+
+    - name: Install uv
+      uses: ./.github/actions/setup-uv
+
+    - name: Install Apt dependencies
+      run: |
+        sudo apt-get update
+        # clang-format-14: the pip build enforces the clang-format gate (no
+        # cmake.define override), so the tool must be present or the build FATALs.
+        sudo apt-get install -y $CORE_APT_DEPS ccache clang-format-14
+
+    - name: Build sdist (validates backend config + metadata)
+      run: |
+        set -euo pipefail
+        uv build --sdist --python 3.11 --out-dir dist
+        ls -la dist
+
+    - name: Editable install
+      run: |
+        set -euo pipefail
+        uv venv --python 3.11 .venv-skbuild
+        # Editable install through scikit-build-core. It drives the same CMake
+        # build, scoped by pyproject.toml (no examples/tests/plugins/clang-format),
+        # and fetches C++ deps via FetchContent.
+        uv pip install --python .venv-skbuild -e .
+
+    - name: Import smoke test
+      run: |
+        set -euo pipefail
+        cat > "${RUNNER_TEMP}/skbuild_smoke.py" <<'PY'
+        import importlib.util
+
+        # (1) ABI check: actually import the compiled pybind11 extensions and the
+        # eager pure-Python packages. `import isaaccapture` also exercises the eager
+        # submodule chain (cloudxr, teleop_session_manager) that the base install
+        # must satisfy with only numpy+pyyaml.
+        import isaaccapture
+        for mod in (
+            "oxr",
+            "deviceio",
+            "deviceio_trackers",
+            "deviceio_session",
+            "schema",
+            "plugin_manager",
+            "camera",
+        ):
+            importlib.import_module(f"isaaccapture.{mod}")
+
+        # (2) Completeness check: every top-level subpackage that the classic wheel
+        # ships (minus GPU-only `viz`, which is auto-OFF here) must be PACKAGED.
+        # find_spec locates the package without importing its optional third-party
+        # deps, so a subpackage silently dropped from the build fails loudly here
+        # even though the smoke env installs no extras.
+        expected = [
+            "isaaccapture.mcap",
+            "isaaccapture.cloudxr",
+            "isaaccapture.teleop_session_manager",
+            "isaaccapture.retargeters",
+            "isaaccapture.retargeting_engine",
+            "isaaccapture.retargeting_engine_ui",
+            "isaaccapture.haptic_devices",
+        ]
+        missing = [m for m in expected if importlib.util.find_spec(m) is None]
+        assert not missing, f"subpackages missing from the wheel: {missing}"
+
+        print("isaaccapture", isaaccapture.__version__, "imported OK;",
+              "all expected subpackages present")
+        PY
+        # Run the editable install directly with the venv's interpreter -- NOT via
+        # `uv run`, which (with [tool.uv] package = false) would use the project's
+        # own .venv without isaaccapture, rather than .venv-skbuild.
+        .venv-skbuild/bin/python "${RUNNER_TEMP}/skbuild_smoke.py"
+
+    - name: Wheel contents of the pip wheel
+      run: |
+        set -euo pipefail
+        # ctest's packaging suite reads the classic uv-built wheels; this is the
+        # only thing that reaches a wheel built by the pip config, which has its
+        # own wheel.packages mapping.
+        uv build --wheel --python 3.11 --out-dir dist-wheel
+        ISAAC_TELEOP_WHEELS_DIR="${PWD}/dist-wheel" \
+          uv run --python 3.11 --directory tests/python/packaging --extra dev \
+          pytest -v test_wheel_contents.py
+
+  # Job conditions cannot read workflow env or matrix; expose configuration as
+  # outputs and remove unsupported architectures before matrix expansion.
+  resolve-ci-config:
+    runs-on: ubuntu-22.04
+    permissions: {}
+    outputs:
+      arches: ${{ steps.resolve.outputs.arches }}
+      gpu-tests: ${{ steps.resolve.outputs.gpu-tests }}
+      skipped-test-jobs: ${{ steps.resolve.outputs.skipped-test-jobs }}
+      wheel-publish: ${{ steps.resolve.outputs.wheel-publish }}
+    steps:
+    - name: Resolve CI capabilities and GPU test architectures
+      id: resolve
+      run: |
+        set -euo pipefail
+        for flag in NO_GPU_TESTS NO_GPU_ARM NO_WHEEL_PUBLISH; do
+          case "${!flag-}" in
+            0|1) ;;
+            *) echo "::error::${flag} must be 0 or 1"; exit 1 ;;
+          esac
+        done
+        # Boolean outputs fail closed: a missing expression value can equal '0'.
+        echo "gpu-tests=$([[ "$NO_GPU_TESTS" == "0" ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+        echo "wheel-publish=$([[ "$NO_WHEEL_PUBLISH" == "0" ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+        # Job conditions and the wheel gate share this list of intentional skips.
+        if [[ "$NO_GPU_TESTS" == "1" ]]; then
+          echo 'skipped-test-jobs=["test-viz-gpu","test-cloudxr"]' >> "$GITHUB_OUTPUT"
+        else
+          echo 'skipped-test-jobs=[]' >> "$GITHUB_OUTPUT"
+        fi
+        if [[ "$NO_GPU_ARM" == "1" ]]; then
+          echo 'arches=["x64"]' >> "$GITHUB_OUTPUT"
+        else
+          echo 'arches=["x64", "arm64"]' >> "$GITHUB_OUTPUT"
+        fi
 
   test-viz-gpu:
     # Runs [gpu]-tagged Catch2 tests for the Televiz module on a self-hosted
@@ -216,12 +704,17 @@ jobs:
     # where these tests SKIP cleanly; this job actually exercises the Vulkan
     # / CUDA paths that build-ubuntu cannot.
     runs-on: [self-hosted, linux, gpu, "${{ matrix.arch }}"]
-    needs: build-ubuntu
+    permissions:
+      contents: read
+    needs: [build-ubuntu, resolve-ci-config]
+    if: >-
+      needs.resolve-ci-config.outputs.skipped-test-jobs != ''
+      && !contains(fromJSON(needs.resolve-ci-config.outputs.skipped-test-jobs), 'test-viz-gpu')
 
     strategy:
       fail-fast: ${{ github.event_name == 'pull_request' }}
       matrix:
-        arch: ['x64', 'arm64']
+        arch: ${{ fromJson(needs.resolve-ci-config.outputs.arches) }}
 
     steps:
     - name: Download viz test binaries
@@ -281,6 +774,58 @@ jobs:
           exit 1
         fi
 
+    # ── camera GPU tests ─────────────────────────────────────────────
+    # The camera library's [gpu]-tagged tests: cameras whose frames are in
+    # CUDA memory, read in place by a reader in another process. They need
+    # the NVIDIA driver only; the library loads libcuda.so.1 itself.
+    #
+    # x64 only. That memory is a discrete GPU's, shared between processes
+    # as a descriptor the driver exports. The arm64 GPU runner is a Jetson,
+    # whose hardware buffers the library carries only when it is built with
+    # the board's headers, which the arm64 build job does not have: built
+    # there, the dmabuf cases skip, and they are run on a board by hand.
+
+    - name: Download camera test binaries
+      if: ${{ matrix.arch == 'x64' }}
+      uses: actions/download-artifact@v7
+      with:
+        name: camera-tests-${{ matrix.arch }}
+
+    - name: Run camera [gpu] tests
+      if: ${{ matrix.arch == 'x64' }}
+      run: |
+        set -euo pipefail
+        mkdir -p camera-tests
+        tar -xzvf camera-tests.tar.gz -C camera-tests
+        cd camera-tests
+        chmod +x camera_tests camera_synthetic_tests camera_synthetic_plugin camera_bench
+        # No --allow-running-no-tests here: both binaries have [gpu] tests, and
+        # one in which they all skip (no device, or a build without CUDA
+        # memory) exits with 4, so the step fails instead of passing empty.
+        # One retry, as for the viz tests above: the runner is shared.
+        run_one() {
+          local bin=$1
+          if ./"${bin}" "[gpu]" --reporter compact; then
+            return 0
+          fi
+          echo "::warning::${bin} [gpu] failed on first attempt; retrying after 5s"
+          sleep 5
+          ./"${bin}" "[gpu]" --reporter compact
+        }
+        failures=0
+        for test_bin in camera_tests camera_synthetic_tests; do
+          echo "================================================================"
+          echo "Running ${test_bin} [gpu]"
+          echo "================================================================"
+          if ! run_one "${test_bin}"; then
+            failures=$((failures + 1))
+          fi
+        done
+        if [ "${failures}" -ne 0 ]; then
+          echo "${failures} camera GPU test binary/binaries reported failures"
+          exit 1
+        fi
+
     # ── viz_python GPU tests ─────────────────────────────────────────
     # build-ubuntu runs the headless Python tests (import smoke, protocol
     # dict shape, numpy round-trip). The remaining viz_python suite —
@@ -300,7 +845,7 @@ jobs:
     - name: Install uv
       uses: ./.github/actions/setup-uv
 
-    - name: Download isaacteleop wheel (py3.12)
+    - name: Download isaaccapture wheel (py3.12)
       uses: actions/download-artifact@v7
       with:
         name: isaacteleop-wheels-${{ matrix.arch }}-py3.12
@@ -310,9 +855,9 @@ jobs:
       run: |
         set -euo pipefail
         shopt -s nullglob
-        wheels=(viz-python-wheels/isaacteleop-*.whl)
+        wheels=(viz-python-wheels/isaaccapture-*.whl)
         if (( ${#wheels[@]} == 0 )); then
-          echo "No isaacteleop wheel found"
+          echo "No isaaccapture wheel found"
           ls -la viz-python-wheels || true
           exit 1
         fi
@@ -321,14 +866,44 @@ jobs:
         # device enumeration occasionally returns empty under contention.
         run_pytest() {
           uv run --python 3.12 \
+                 --find-links viz-python-wheels \
                  --with "${wheels[0]}" \
                  --with pytest \
                  --with numpy \
                  --with cupy-cuda12x \
-                 pytest -v --tb=short src/viz/python_tests/
+                 pytest -v --tb=short tests/python/viz/
         }
         if ! run_pytest; then
           echo "::warning::viz_python GPU tests failed on first attempt; retrying after 5s"
+          sleep 5
+          run_pytest
+        fi
+
+    # The camera reader's tests of cameras in CUDA memory, against the same
+    # wheel: its bundled camera_synthetic plugin as a process, read with CuPy.
+    # build-ubuntu runs the rest of that suite; there these skip (no CuPy).
+    # x64 only, as the camera [gpu] tests above.
+    - name: Run camera Python tests against the GPU
+      if: ${{ matrix.arch == 'x64' }}
+      run: |
+        set -euo pipefail
+        shopt -s nullglob
+        wheels=(viz-python-wheels/isaaccapture-*.whl)
+        # pytest passes when its tests skip, and the two that read on the device
+        # have to have run: hence the count.
+        run_pytest() {
+          uv run --python 3.12 \
+                 --find-links viz-python-wheels \
+                 --with "${wheels[0]}" \
+                 --with pytest \
+                 --with numpy \
+                 --with cupy-cuda12x \
+                 pytest -v --tb=short -rs -k "cuda or device" tests/python/core/camera/ \
+            | tee camera-python.log \
+            && grep -q -E "[2-9] passed" camera-python.log
+        }
+        if ! run_pytest; then
+          echo "::warning::camera Python GPU tests failed on first attempt; retrying after 5s"
           sleep 5
           run_pytest
         fi
@@ -344,6 +919,8 @@ jobs:
     # in ways that produce false positives. The GPU surface is covered
     # by test-viz-gpu on the self-hosted runner.
     runs-on: ubuntu-22.04
+    permissions:
+      contents: read
     needs: build-ubuntu
 
     steps:
@@ -358,20 +935,25 @@ jobs:
     - name: Install Apt dependencies
       run: |
         sudo apt-get update
-        sudo apt-get install -y build-essential cmake libx11-dev clang-format-14 ccache libvulkan-dev glslang-tools \
-          libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libxext-dev libxkbcommon-dev \
-          libwayland-dev wayland-protocols
+        sudo apt-get install -y $CORE_APT_DEPS \
+          ccache clang-format-14
 
     - name: Install CUDA toolkit
       uses: ./.github/actions/setup-cuda
 
-    - name: Cache ccache
-      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+    - name: Restore ccache
+      id: ccache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
       with:
         path: ~/.cache/ccache
-        key: ccache-${{ runner.os }}-${{ runner.arch }}-sanitizers-${{ hashFiles('**/CMakeLists.txt') }}
+        key: ccache-${{ runner.os }}-${{ runner.arch }}-sanitizers-${{ github.sha }}
         restore-keys: |
           ccache-${{ runner.os }}-${{ runner.arch }}-sanitizers-
+
+    - name: Reset ccache stats
+      run: |
+        ccache --zero-stats
+        echo "CCACHE_SINCE=$(date +%s)" >> "$GITHUB_ENV"
 
     - name: Configure CMake (ASAN + UBSAN)
       run: |
@@ -391,8 +973,24 @@ jobs:
 
     - name: Build viz tests
       run: |
-        cmake --build build-san --parallel 4 \
+        cmake --build build-san --parallel "$(nproc)" \
           --target viz_core_tests viz_layers_tests viz_session_tests
+
+    - name: ccache stats
+      run: |
+        ccache --show-stats
+        ccache --print-stats | awk '$2 != 0'
+
+    - name: Trim ccache
+      if: ${{ env.CCACHE_SAVE == 'true' }}
+      run: ccache --evict-older-than "$(( $(date +%s) - CCACHE_SINCE ))s"
+
+    - name: Save ccache
+      if: ${{ env.CCACHE_SAVE == 'true' }}
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+      with:
+        path: ~/.cache/ccache
+        key: ${{ steps.ccache.outputs.cache-primary-key }}
 
     - name: Run viz [unit] tests under sanitizers
       env:
@@ -402,15 +1000,46 @@ jobs:
         set -euo pipefail
         ctest --test-dir build-san -L unit --output-on-failure
 
+  # Drop main's superseded ccache generations so they do not hold the repository's
+  # cache quota until LRU eviction reaches them. A job-level if cannot read env.
+  prune-ccache:
+    runs-on: ubuntu-22.04
+    permissions:
+      actions: write
+    needs: [build-ubuntu, test-viz-sanitizers]
+    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+
+    steps:
+    - name: Delete superseded ccache entries
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+      run: |
+        set -euo pipefail
+        # Group by the key minus its trailing hash and keep each group's newest entry.
+        gh api --paginate "repos/${GH_REPO}/actions/caches?ref=refs/heads/main&key=ccache-&per_page=100" \
+            --jq '.actions_caches[] | [.id, .key, .created_at] | @tsv' \
+          | sort -t $'\t' -k3,3r \
+          | awk -F '\t' '{ p = $2; sub(/-[0-9a-f]+$/, "", p); if (seen[p]++) print $1 "\t" $2 }' \
+          | while IFS=$'\t' read -r id key; do
+              echo "Deleting ${key}"
+              gh api -X DELETE "repos/${GH_REPO}/actions/caches/${id}" > /dev/null
+            done
+
   test-cloudxr:
     runs-on: [self-hosted, linux, gpu, "${{ matrix.arch }}"]
-    needs: build-ubuntu
+    permissions:
+      contents: read
+    needs: [build-ubuntu, resolve-ci-config]
+    if: >-
+      needs.resolve-ci-config.outputs.skipped-test-jobs != ''
+      && !contains(fromJSON(needs.resolve-ci-config.outputs.skipped-test-jobs), 'test-cloudxr')
 
     strategy:
       fail-fast: ${{ github.event_name == 'pull_request' }}
       matrix:
-        python_version: ['3.10', '3.11', '3.12', '3.13']
-        arch: ['x64', 'arm64']
+        python_version: ['3.11', '3.12', '3.13']
+        arch: ${{ fromJson(needs.resolve-ci-config.outputs.arches) }}
 
     steps:
     - name: Checkout code
@@ -445,15 +1074,45 @@ jobs:
         # Run tests with CloudXR runtime
         ./scripts/run_tests_with_cloudxr.sh --python-version ${{ matrix.python_version }}
 
+  # The hosted client is served from this commit's build: the Pages slot for a
+  # new VERSION exists only after main deploys it, which a bump PR cannot wait for.
+  build-web-client:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+
+    - name: Build CloudXR web client
+      uses: ./.github/actions/build-cloudxr-web-client
+
+    - name: Upload web client artifact
+      uses: actions/upload-artifact@v6
+      with:
+        name: webxr-client
+        path: deps/cloudxr/webxr_client/build
+
   test-teleop-ros2:
-    runs-on: [self-hosted, linux, gpu, "${{ matrix.arch }}"]
-    needs: build-ubuntu
+    # Unit tests and MCAP replay require no GPU; only live CloudXR does.
+    runs-on: >-
+      ${{ needs.resolve-ci-config.outputs.gpu-tests == 'true'
+      && fromJSON(format('["self-hosted", "linux", "gpu", "{0}"]', matrix.arch))
+      || (matrix.arch == 'arm64' && 'ubuntu-22.04-arm' || 'ubuntu-22.04') }}
+    permissions:
+      contents: read
+    needs: [build-ubuntu, build-web-client, resolve-ci-config]
+    env:
+      # /tmp is the only host path these runners are known to bind-mount into containers.
+      WEB_CLIENT_DIR: /tmp/webxr_client_${{ github.run_id }}_${{ github.run_attempt }}_${{ matrix.arch }}
 
     strategy:
       fail-fast: ${{ github.event_name == 'pull_request' }}
       matrix:
-        python_version: ['3.10', '3.12']
-        arch: ['x64', 'arm64']
+        python_version: ['3.12']
+        arch: ${{ fromJson(needs.resolve-ci-config.outputs.arches) }}
 
     steps:
     - name: Checkout code
@@ -464,53 +1123,52 @@ jobs:
     - name: Install uv
       uses: ./.github/actions/setup-uv
 
-    - name: Download install artifacts
-      uses: actions/download-artifact@v7
-      with:
-        name: isaacteleop-install-release-${{ matrix.arch }}-py${{ matrix.python_version }}
-
-    - name: Extract tarball to preserve permissions
-      run: |
-        mkdir -p install
-        tar -xvf isaacteleop-install.tar -C install
-
     - name: Set up Docker Buildx
       uses: docker/setup-buildx-action@v4
 
-    - name: Setup robotic_grounding source bundle
-      id: setup-v2d-src
-      if: ${{ !startsWith(github.ref_name, 'release/') && !startsWith(github.base_ref, 'release/') }}
-      uses: ./.github/actions/setup-v2d-src
-      with:
-        github-token: ${{ secrets.V2D_RETARGETER_TOKEN }}
-
+    # Each ROS distro is tied to its own system Python, so the distro follows
+    # from the matrix entry: Jazzy is 3.12. Humble would be 3.10, which is below
+    # the supported floor.
     - name: Set ROS Distro
       id: ros-distro
       run: |
-        if [ "${{ matrix.python_version }}" = "3.10" ]; then
-          echo "ROS_DISTRO=humble" >> $GITHUB_ENV
-        elif [ "${{ matrix.python_version }}" = "3.12" ]; then
+        if [ "${{ matrix.python_version }}" = "3.12" ]; then
           echo "ROS_DISTRO=jazzy" >> $GITHUB_ENV
+        else
+          echo "::error::No ROS distro mapped to Python ${{ matrix.python_version }}"
+          exit 1
         fi
 
     - name: Setup CloudXR SDK
       uses: ./.github/actions/setup-cloudxr-sdk
-      with:
-        ngc-api-key: ${{ secrets.NGC_TELEOP_CORE_GITHUB_SERVICE_KEY }}
 
     - name: Build teleop_ros2 image
       run: |
         docker build -f examples/teleop_ros2/Dockerfile \
           --build-arg ROS_DISTRO=${{ env.ROS_DISTRO }} \
           --build-arg PYTHON_VERSION=${{ matrix.python_version }} \
-          --build-arg BUNDLE_ROBOTIC_GROUNDING=${{ steps.setup-v2d-src.outputs.bundled || 'false' }} \
           -t teleop_ros2_ref:${{ env.ROS_DISTRO }} .
 
-    # MCAP replay path: feed a recorded fixture through the node
-    # (SessionMode.REPLAY, no CloudXR runtime / GPU) across all teleop modes and
-    # verify the published topics. The cheaper, deterministic check; runs before
-    # the live bring-up below, which reuses the same image and removes it on
-    # teardown.
+    - name: Run teleop_ros2 Python unit tests
+      run: |
+        set -euo pipefail
+        TEST_IMAGE="teleop_ros2_ref-tests:${{ env.ROS_DISTRO }}"
+        trap 'docker image rm -f "$TEST_IMAGE" >/dev/null 2>&1 || true' EXIT
+
+        docker build -f examples/teleop_ros2/Dockerfile \
+          --target test \
+          --build-arg ROS_DISTRO=${{ env.ROS_DISTRO }} \
+          --build-arg PYTHON_VERSION=${{ matrix.python_version }} \
+          -t "$TEST_IMAGE" .
+
+        docker run --rm \
+          -e PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
+          --entrypoint bash "$TEST_IMAGE" -c \
+          "source /usr/local/bin/teleop-env-setup && \
+           exec uv run --with pytest --no-sync pytest -v --tb=short tests"
+
+    # Replay a recorded fixture across teleop modes and verify published topics
+    # without a CloudXR runtime or GPU. Live bring-up reuses this image when enabled.
     - name: Verify application modes (MCAP replay)
       run: |
         set -euo pipefail
@@ -529,12 +1187,25 @@ jobs:
           --user "$(id -u):$(id -g)" \
           -v /tmp:/tmp \
           --entrypoint bash teleop_ros2_ref:${{ env.ROS_DISTRO }} -c \
-          "source /usr/local/bin/teleop-env-setup && exec /opt/isaacteleop/install/examples/teleop_ros2/cpp/integration_tests/teleop_ros2_mcap_generator '$REPLAY_MCAP'"
+          "source /usr/local/bin/teleop-env-setup && exec /opt/isaaccapture/install/examples/teleop_ros2/cpp/integration_tests/teleop_ros2_mcap_generator '$REPLAY_MCAP'"
 
-        for mode in controller_teleop hand_teleop controller_raw full_body; do
-          echo "Testing mode: $mode"
-          LOG_FILE="${LOG_FILE_BASE}_${mode}.log"
-          RUN_NAME="teleop-ros2-${PROJECT_NAME}-${mode//_/-}"
+        scenarios=(
+          "controller_teleop mode_default native"
+          "hand_teleop mode_default native"
+          "controller_raw mode_default native"
+          "full_body mode_default native"
+          "controller_teleop pink_ik native"
+          "controller_teleop wuji native"
+          "hand_teleop wuji native"
+          "controller_teleop dexpilot manus"
+          "controller_teleop dexpilot wuji"
+        )
+        for scenario in "${scenarios[@]}"; do
+          read -r mode hand_retargeter hand_tracking_provider <<< "$scenario"
+          scenario_name="${mode}_${hand_retargeter}_${hand_tracking_provider}"
+          echo "Testing mode: $mode (hand_retargeter=$hand_retargeter, hand_tracking_provider=$hand_tracking_provider)"
+          LOG_FILE="${LOG_FILE_BASE}_${scenario_name}.log"
+          RUN_NAME="teleop-ros2-${PROJECT_NAME}-${scenario_name//_/-}"
           verifier_rc=0
           docker_rc=0
           started=false
@@ -546,8 +1217,9 @@ jobs:
             --network host \
             -v /tmp:/tmp \
             -e PYTHONUNBUFFERED=1 \
+            -e WUJI_TELEMETRY_DISABLE=1 \
             --entrypoint bash teleop_ros2_ref:${{ env.ROS_DISTRO }} -c \
-            "source /usr/local/bin/teleop-env-setup && exec uv run --no-sync teleop_ros2_node.py --ros-args -p mode:=$mode -p mcap_replay_path:=$REPLAY_MCAP" >/dev/null
+            "source /usr/local/bin/teleop-env-setup && exec uv run --no-sync python -m isaaccapture_examples.teleop_ros2 --ros-args -p mode:=$mode -p hand_retargeter:=$hand_retargeter -p hand_tracking_provider:=$hand_tracking_provider -p mcap_replay_path:=$REPLAY_MCAP" >/dev/null
 
           deadline=$((SECONDS + READINESS_TIMEOUT_SEC))
           while [ "$SECONDS" -lt "$deadline" ]; do
@@ -573,7 +1245,7 @@ jobs:
             if docker exec \
               -e PYTHONUNBUFFERED=1 \
               "$RUN_NAME" bash -c \
-              "source /usr/local/bin/teleop-env-setup && exec uv run --no-sync integration_tests/teleop_ros2_topic_verifier.py --mode $mode"; then
+              "source /usr/local/bin/teleop-env-setup && exec uv run --no-sync python -m isaaccapture_examples.teleop_ros2.integration_tests.teleop_ros2_topic_verifier --mode $mode --hand-retargeter $hand_retargeter --hand-tracking-provider $hand_tracking_provider"; then
               verifier_rc=0
             else
               verifier_rc=$?
@@ -584,11 +1256,11 @@ jobs:
           else
             running=$(docker inspect -f '{{.State.Running}}' "$RUN_NAME" 2>/dev/null || echo false)
             if [ "$running" = "true" ]; then
-              echo "Error: TeleopSession did not report readiness within ${READINESS_TIMEOUT_SEC}s in mode $mode"
+              echo "Error: TeleopSession did not report readiness within ${READINESS_TIMEOUT_SEC}s for $scenario_name"
               docker stop --time 5 "$RUN_NAME" >/dev/null || true
               docker wait "$RUN_NAME" >/dev/null || true
             else
-              echo "Error: teleop_ros2_node exited before readiness in mode $mode (exit code $docker_rc)"
+              echo "Error: teleop_ros2_node exited before readiness for $scenario_name (exit code $docker_rc)"
             fi
           fi
 
@@ -604,18 +1276,24 @@ jobs:
             exit 1
           fi
           if [ "$verifier_rc" -ne 0 ]; then
-            echo "Error: topic verifier failed in mode $mode (exit code $verifier_rc)"
+            echo "Error: topic verifier failed for $scenario_name (exit code $verifier_rc)"
             exit "$verifier_rc"
           fi
         done
 
-    # Live CloudXR bring-up on the same GPU runner, reusing the teleop_ros2_ref
-    # image built above. Runs the teleop_ros2 node against a real in-process
-    # CloudXR runtime (CloudXRLauncher launches the runtime + WSS proxy) and
-    # asserts clean bring-up. No XR client connects, so the session never starts
-    # and topics are not verified here; this exercises the CloudXR launch path
-    # the replay phase above cannot.
+    - name: Download web client artifact
+      if: ${{ needs.resolve-ci-config.outputs.gpu-tests == 'true' }}
+      uses: actions/download-artifact@v7
+      with:
+        name: webxr-client
+        path: ${{ env.WEB_CLIENT_DIR }}
+
+    # Live CloudXR and managed-plugin bring-up on the same GPU runner, reusing
+    # the teleop_ros2_ref image built above. Runs the teleop_ros2 node against a
+    # real in-process CloudXR runtime and requires the bundled Wuji plugin to
+    # start through TeleopSession. No XR client or glove is required.
     - name: Verify live CloudXR bring-up
+      if: ${{ needs.resolve-ci-config.outputs.gpu-tests == 'true' }}
       run: |
         set -euo pipefail
 
@@ -623,17 +1301,18 @@ jobs:
         RUN_NAME="teleop-ros2-cloudxr-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${{ matrix.arch }}-${{ env.ROS_DISTRO }}"
         LOG_FILE="/tmp/ros2_cloudxr_output_${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT}_${{ matrix.arch }}_${{ env.ROS_DISTRO }}.log"
         MODE="controller_teleop"
+        HAND_RETARGETER="dexpilot"
+        HAND_TRACKING_PROVIDER="wuji"
 
         # The node logs this after CloudXRLauncher returns: runtime ready + WSS
         # proxy up. This is the primary bring-up marker.
         BRINGUP_MARKER="CloudXR runtime and WSS proxy started"
-        # After bring-up the node enters the live session loop. With no XR client
-        # connected it logs the retry warning; if a device/system is present it
-        # logs session start. Either proves the loop is live.
-        LOOP_MARKER_A="TeleopSession started successfully"
-        LOOP_MARKER_B="No XR client connected"
-        # Hard failures from the launcher/runtime.
-        FAIL_RE="CloudXR runtime failed to start|SDK missing libcloudxr.so|CloudXR EULA was not accepted|CloudXR launcher is not running|runtime process exited unexpectedly|WSS proxy thread stopped unexpectedly"
+        SESSION_MARKER="TeleopSession started successfully"
+        # The console names a logger by its last segment only (logging_config's
+        # default), so the plugin's line reads "[WujiGlovePlugin] ...".
+        PLUGIN_MARKER_RE="\[WujiGlovePlugin\].*initialized and running"
+        # Hard failures from the launcher, runtime, or plugin lifecycle.
+        FAIL_RE="CloudXR runtime failed to start|SDK missing libcloudxr.so|CloudXR EULA was not accepted|CloudXR launcher is not running|runtime process exited unexpectedly|WSS proxy thread stopped unexpectedly|Plugin process exited immediately|Required plugin .* was not discovered"
 
         BRINGUP_TIMEOUT_SEC=180
         LOOP_TIMEOUT_SEC=30
@@ -645,7 +1324,6 @@ jobs:
         cleanup() {
           docker logs "$RUN_NAME" > "$LOG_FILE" 2>&1 || true
           docker rm -f "$RUN_NAME" >/dev/null 2>&1 || true
-          docker image rm -f "$IMAGE" >/dev/null 2>&1 || true
         }
         trap cleanup EXIT
 
@@ -654,10 +1332,13 @@ jobs:
         docker run -d \
           --name "$RUN_NAME" \
           --gpus all \
+          -v "$WEB_CLIENT_DIR:/opt/webxr_client:ro" \
+          -e TELEOP_WEB_CLIENT_STATIC_DIR=/opt/webxr_client \
           -e PYTHONUNBUFFERED=1 \
           -e ACCEPT_CLOUDXR_EULA=Y \
+          -e WUJI_TELEMETRY_DISABLE=1 \
           --entrypoint bash "$IMAGE" -c \
-          "source /usr/local/bin/teleop-env-setup && exec uv run --no-sync teleop_ros2_node.py --ros-args -p mode:=$MODE -p cloudxr_accept_eula:=true" >/dev/null
+          "source /usr/local/bin/teleop-env-setup && exec uv run --no-sync python -m isaaccapture_examples.teleop_ros2 --ros-args -p mode:=$MODE -p hand_retargeter:=$HAND_RETARGETER -p hand_tracking_provider:=$HAND_TRACKING_PROVIDER -p cloudxr_accept_eula:=true" >/dev/null
 
         fail() {
           echo "Error: $1"
@@ -674,7 +1355,7 @@ jobs:
           docker logs "$RUN_NAME" > "$LOG_FILE" 2>&1 || true
 
           if grep -Eq "$FAIL_RE" "$LOG_FILE"; then
-            fail "CloudXR runtime/launcher reported a fatal error during bring-up"
+            fail "live bring-up reported a fatal error"
           fi
           if grep -qF "$BRINGUP_MARKER" "$LOG_FILE"; then
             bringup=true
@@ -695,30 +1376,33 @@ jobs:
         fi
         echo "CloudXR runtime + WSS proxy came up."
 
-        # Phase 2: confirm the node entered the live session loop.
-        loop=false
+        # Phase 2: require both the live session and managed Wuji plugin.
+        ready=false
         deadline=$((SECONDS + LOOP_TIMEOUT_SEC))
         while [ "$SECONDS" -lt "$deadline" ]; do
           docker logs "$RUN_NAME" > "$LOG_FILE" 2>&1 || true
           if grep -Eq "$FAIL_RE" "$LOG_FILE"; then
-            fail "CloudXR runtime/launcher reported a fatal error after bring-up"
+            fail "live bring-up reported a fatal error after CloudXR startup"
           fi
-          if grep -qF "$LOOP_MARKER_A" "$LOG_FILE" || grep -qF "$LOOP_MARKER_B" "$LOG_FILE"; then
-            loop=true
+          if grep -qF "$SESSION_MARKER" "$LOG_FILE" && grep -Eq "$PLUGIN_MARKER_RE" "$LOG_FILE"; then
+            ready=true
             break
           fi
           running=$(docker inspect -f '{{.State.Running}}' "$RUN_NAME" 2>/dev/null || echo false)
           if [ "$running" != "true" ]; then
             rc=$(docker inspect -f '{{.State.ExitCode}}' "$RUN_NAME" 2>/dev/null || echo 1)
-            fail "node exited before entering the live session loop (exit code $rc)"
+            fail "node exited before the live session and Wuji plugin started (exit code $rc)"
           fi
           sleep "$POLL_INTERVAL_SEC"
         done
 
-        if [ "$loop" != true ]; then
-          fail "node did not enter the live session loop within ${LOOP_TIMEOUT_SEC}s"
+        if [ "$ready" != true ]; then
+          fail "live session and Wuji plugin did not start within ${LOOP_TIMEOUT_SEC}s"
         fi
-        echo "Node entered the live session loop."
+        if ! docker exec "$RUN_NAME" pgrep -f '(^|/)wuji_glove_plugin( |$)' >/dev/null; then
+          fail "Wuji plugin process is not running after startup"
+        fi
+        echo "Live session and managed Wuji plugin started."
 
         # Phase 3: soak. The node calls launcher.health_check() every loop, so a
         # dead runtime/WSS proxy would crash it. Surviving the soak with no fatal
@@ -726,30 +1410,42 @@ jobs:
         sleep "$SOAK_SEC"
         docker logs "$RUN_NAME" > "$LOG_FILE" 2>&1 || true
         if grep -Eq "$FAIL_RE" "$LOG_FILE"; then
-          fail "CloudXR runtime/launcher reported a fatal error during soak"
+          fail "live bring-up reported a fatal error during soak"
         fi
         running=$(docker inspect -f '{{.State.Running}}' "$RUN_NAME" 2>/dev/null || echo false)
         if [ "$running" != "true" ]; then
           rc=$(docker inspect -f '{{.State.ExitCode}}' "$RUN_NAME" 2>/dev/null || echo 1)
           fail "node exited during the ${SOAK_SEC}s soak (exit code $rc)"
         fi
+        if ! docker exec "$RUN_NAME" pgrep -f '(^|/)wuji_glove_plugin( |$)' >/dev/null; then
+          fail "Wuji plugin process exited during the ${SOAK_SEC}s soak"
+        fi
 
         docker stop --time 5 "$RUN_NAME" >/dev/null || true
         echo "===== teleop_ros2 (live) container log ====="
         cat "$LOG_FILE" 2>/dev/null || echo "No log captured"
-        echo "Live CloudXR bring-up verified for mode $MODE (${{ env.ROS_DISTRO }}, ${{ matrix.arch }})."
+        echo "Live CloudXR and Wuji plugin bring-up verified for mode $MODE (${{ env.ROS_DISTRO }}, ${{ matrix.arch }})."
 
-  # These are the actual dependency jobs for publish-wheel. publish-wheel
-  # depends only on wheel-gate so the dependency list lives in one place, while
-  # this gate still runs for fork PRs where publish-wheel is intentionally skipped.
+    - name: Remove teleop_ros2 image and web client
+      if: ${{ always() }}
+      run: |
+        docker image rm -f teleop_ros2_ref:${{ env.ROS_DISTRO }} >/dev/null 2>&1 || true
+        rm -rf "$WEB_CLIENT_DIR"
+
+  # Validation dependencies live here, including for runs that do not publish.
+  # Only configured skips are allowed; publishing requires all test jobs enabled.
   wheel-gate:
     runs-on: ubuntu-22.04
     permissions: {}
     needs:
+      - resolve-ci-config
       - build-ubuntu
+      - test-sbom-collector
+      - test-pose-provider
       - test-viz-gpu
       - test-viz-sanitizers
       - test-cloudxr
+      - build-web-client
       - test-teleop-ros2
     if: ${{ always() }}
 
@@ -757,13 +1453,20 @@ jobs:
     - name: Require wheel dependencies success
       env:
         NEEDS_JSON: ${{ toJson(needs) }}
+        SKIPPED_TEST_JOBS: ${{ needs.resolve-ci-config.outputs.skipped-test-jobs }}
+        WHEEL_PUBLISH: ${{ needs.resolve-ci-config.outputs.wheel-publish }}
       run: |
         set -euo pipefail
 
         failed_jobs="$(
-          jq -r '
+          jq -r --argjson skipped_tests "$SKIPPED_TEST_JOBS" '
             to_entries[]
+            | .key as $job
             | select(.value.result != "success")
+            | select((
+                .value.result == "skipped"
+                and ($skipped_tests | index($job) != null)
+              ) | not)
             | "\(.key) completed with result: \(.value.result)"
           ' <<< "${NEEDS_JSON}"
         )"
@@ -773,24 +1476,141 @@ jobs:
           exit 1
         fi
 
-        echo "All wheel dependency jobs completed successfully"
+        if jq -e 'length > 0' <<< "$SKIPPED_TEST_JOBS" > /dev/null; then
+          skipped_jobs="$(jq -r '[to_entries[] | select(.value.result == "skipped") | .key] | join(", ")' <<< "$NEEDS_JSON")"
+          message="NO_GPU_TESTS=1: skipped jobs: ${skipped_jobs:-none}; test-teleop-ros2 runs CPU checks only, without live CloudXR."
+          echo "::notice::$message"
+          echo "$message" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$WHEEL_PUBLISH" == "true" ]]; then
+            echo "::error::Wheel publishing requires GPU validation; set NO_GPU_TESTS=0 or NO_WHEEL_PUBLISH=1."
+            echo "Wheel publishing requires GPU validation." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+        fi
+
+        echo "All required wheel dependency jobs completed successfully"
+
+  publish-sbom-evidence:  # durable copies attached to the GitHub release
+    # Attach durable evidence to releases; Actions artifacts expire.
+    runs-on: ubuntu-22.04
+    needs:
+      - wheel-gate
+      - resolve-ci-config
+    permissions:
+      contents: write
+    timeout-minutes: 20
+    env:
+      ARCHIVE: isaaccapture-sbom-${{ github.ref_name }}
+
+    # !cancelled() lets wheel-gate's result decide despite skipped upstream jobs.
+    if: >-
+      !cancelled()
+      && needs.wheel-gate.result == 'success'
+      && needs.resolve-ci-config.outputs.wheel-publish == 'true'
+      && github.repository_id == '1092046207'
+      && startsWith(github.ref, 'refs/tags/v')
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v6
+      with:
+        fetch-depth: 1
+        persist-credentials: false
+
+    - name: Install uv
+      uses: ./.github/actions/setup-uv
+
+    - name: Download wheel artifacts
+      uses: actions/download-artifact@v7
+      with:
+        pattern: isaacteleop-wheels-*
+        merge-multiple: true
+        path: wheels
+
+    - name: Download wheel SBOM sidecars
+      uses: actions/download-artifact@v7
+      with:
+        pattern: isaaccapture-sbom-*
+        path: sbom-sidecars
+
+    # Fix manifest and archive timestamps for reproducible reruns.
+    - name: Pin the build clock to the commit
+      run: echo "SOURCE_DATE_EPOCH=$(git log -1 --pretty=%ct)" >> "$GITHUB_ENV"
+
+    - name: Pack and verify the release evidence archive
+      run: |
+        set -euo pipefail
+
+        # Universal wheels repeat across matrix entries. Reject conflicting copies
+        # and publish only the evidence bound by the merged manifest.
+        uv run --project scripts/sbom --python 3.12 \
+          isaaccapture-sbom merge-manifests \
+          --output "${ARCHIVE}/isaaccapture-sbom-manifest.json" \
+          --evidence-out "${ARCHIVE}" \
+          sbom-sidecars/*/manifest.json
+
+        # ZIP preserves filenames that GitHub renames in loose assets (`!` to `.`).
+        # Fix times, modes, order, and extra fields for reproducibility;
+        # ZIP stores local time, so set TZ too.
+        touch -d "@${SOURCE_DATE_EPOCH}" "${ARCHIVE}"/*
+        chmod 644 "${ARCHIVE}"/*
+        printf '%s\n' "${ARCHIVE}"/* | LC_ALL=C sort \
+          | TZ=UTC zip -X -q "${ARCHIVE}.zip" -@
+
+        # Verify the unpacked release using the published consumer procedure.
+        unzip -q "${ARCHIVE}.zip" -d unpacked
+        uv run --project scripts/sbom --python 3.12 \
+          isaaccapture-sbom check-set \
+          --manifest "unpacked/${ARCHIVE}/isaaccapture-sbom-manifest.json" \
+          --wheel-dir wheels --evidence-dir "unpacked/${ARCHIVE}"
+
+        unzip -l "${ARCHIVE}.zip"
+
+    - name: Attach evidence to the release
+      env:
+        GH_TOKEN: ${{ github.token }}
+        TAG: ${{ github.ref_name }}
+      run: |
+        set -euo pipefail
+
+        # The tag can trigger this job before release-tag.yml creates its draft.
+        # Wait for that release to preserve its draft/approval step.
+        deadline=$(( SECONDS + 900 ))
+        until gh release view "${TAG}" >/dev/null 2>&1; do
+          if (( SECONDS >= deadline )); then
+            echo "::error::No release exists for ${TAG} after 15 minutes; evidence not attached."
+            exit 1
+          fi
+          echo "Waiting for the ${TAG} release to be created..."
+          sleep 20
+        done
+
+        gh release upload "${TAG}" "${ARCHIVE}.zip" --clobber
+
+        echo "Attached ${ARCHIVE}.zip to ${TAG}"
 
   publish-wheel:  # to internal Artifactory
     runs-on: [self-hosted, linux]
     permissions: {}
     needs:
       - wheel-gate
+      - resolve-ci-config
     outputs:
       wheel_paths: ${{ steps.upload-artifactory.outputs.wheel_paths }}
     environment: dev
-    timeout-minutes: 10
+    timeout-minutes: 30
 
-    # Publish only for same-repo runs (pushes or non-fork PRs). github.repository
-    # is the base repo even for fork PRs, so compare the PR head repo instead.
+    # Skips propagate through the full dependency chain, even past a successful
+    # wheel-gate. publish-wheel, kitmaker, and kitmaker-status need !cancelled()
+    # plus their immediate dependency's result to continue after intentional skips.
+    # Keep folded-scalar continuations equally indented so YAML folds to one line.
+    # github.repository identifies the base even for fork PRs; check the head too.
     if: >-
-      needs.wheel-gate.result == 'success'
+      !cancelled()
+      && needs.wheel-gate.result == 'success'
+      && needs.resolve-ci-config.outputs.wheel-publish == 'true'
       && (github.event_name != 'pull_request'
-        || github.event.pull_request.head.repo.full_name == github.repository)
+      || github.event.pull_request.head.repo.full_name == github.repository)
 
     steps:
     - name: Set up Python
@@ -800,7 +1620,7 @@ jobs:
 
     - name: Ensure clean wheels directory
       run: |
-        rm -rf wheels
+        rm -rf wheels sbom-sidecars
 
     - name: Download wheel artifacts
       uses: actions/download-artifact@v7
@@ -808,6 +1628,76 @@ jobs:
         pattern: isaacteleop-wheels-*
         merge-multiple: true
         path: wheels
+
+    - name: Download wheel SBOM sidecars
+      uses: actions/download-artifact@v7
+      with:
+        pattern: isaaccapture-sbom-*
+        path: sbom-sidecars
+
+    - name: Verify wheel variant coverage and digests
+      run: |
+        set -euo pipefail
+
+        # Keep platform and ABI lists aligned with the build-ubuntu Release matrix.
+        platforms=(x86_64 aarch64)
+        abis=(cp311 cp312 cp313)
+        expected=$(( ${#platforms[@]} * ${#abis[@]} ))
+
+        shopt -s nullglob
+        manifests=(sbom-sidecars/*/manifest.json)
+        if (( ${#manifests[@]} != expected )); then
+          echo "Expected ${expected} SBOM manifests, found ${#manifests[@]}"
+          ls -la sbom-sidecars || true
+          exit 1
+        fi
+
+        declare -A named=()
+        for manifest in "${manifests[@]}"; do
+          while IFS=$'\t' read -r filename digest; do
+            wheel="wheels/${filename}"
+            if [[ ! -f "${wheel}" ]]; then
+              echo "Manifest names ${filename}, which is not among the downloaded wheels"
+              exit 1
+            fi
+            actual="$(sha256sum "${wheel}" | cut -d' ' -f1)"
+            if [[ "${actual}" != "${digest}" ]]; then
+              echo "${filename} was modified after its digest was bound"
+              echo "  manifest: ${digest}"
+              echo "  actual:   ${actual}"
+              exit 1
+            fi
+            named["${filename}"]=1
+          done < <(jq -r '.wheels[] | [.filename, .sha256] | @tsv' "${manifest}")
+        done
+
+        # Every downloaded wheel is uploaded below, so require evidence for all of them.
+        for wheel in wheels/*.whl; do
+          name="$(basename "${wheel}")"
+          if [[ -z "${named[${name}]:-}" ]]; then
+            echo "${name} is among the downloaded wheels, and no manifest names it"
+            exit 1
+          fi
+        done
+
+        for platform in "${platforms[@]}"; do
+          for abi in "${abis[@]}"; do
+            found=0
+            for filename in "${!named[@]}"; do
+              if [[ "${filename}" == *"-${abi}-${abi}-manylinux"*"_${platform}.whl" ]]; then
+                found=1
+                break
+              fi
+            done
+            if (( found == 0 )); then
+              echo "No wheel was published for ${abi} on ${platform}"
+              printf '  have: %s\n' "${!named[@]}"
+              exit 1
+            fi
+          done
+        done
+
+        echo "All ${expected} wheel variants present and matching their recorded digests"
 
     - name: Upload wheel(s) to Artifactory
       id: upload-artifactory
@@ -858,28 +1748,36 @@ jobs:
           wheel_name="$(basename "${wheel}")"
           echo "Resolving Artifactory URL for ${wheel_name}"
 
-          search_json="$(curl --fail-with-body --show-error --silent --location --get --connect-timeout 10 --max-time 60 \
+          search_json="$(curl --fail-with-body --show-error --location --get --connect-timeout 10 --max-time 120 \
             --retry 3 --retry-delay 5 --retry-all-errors \
             -u "${ARTIFACTORY_USERNAME}:${ARTIFACTORY_API_KEY}" \
             --data-urlencode "name=${wheel_name}" \
             --data-urlencode "repos=${ARTIFACTORY_REPO}" \
             "${ARTIFACTORY_URL%/}/api/search/artifact")"
 
-          result_count="$(jq '.results | length' <<< "${search_json}")"
+          # Name searches also return .whl.metadata sidecars; require the exact wheel in this repository.
+          wheel_results="$(jq --arg wheel_name "${wheel_name}" \
+            --arg storage_prefix "${ARTIFACTORY_URL%/}/api/storage/${ARTIFACTORY_REPO}/" '
+              .results
+              | if type != "array" then error("Artifactory results must be an array") else . end
+              | map(select(.uri | startswith($storage_prefix) and endswith("/" + $wheel_name)
+                  and (contains("?") | not) and (contains("#") | not)))
+            ' <<< "${search_json}")"
+          result_count="$(jq 'length' <<< "${wheel_results}")"
           if [[ "${result_count}" -ne 1 ]]; then
             echo "Expected exactly 1 Artifactory search result for ${wheel_name}, but got ${result_count}"
             echo "${search_json}"
             exit 1
           fi
 
-          storage_uri="$(jq -r '.results[0].uri // empty' <<< "${search_json}")"
+          storage_uri="$(jq -r '.[0].uri // empty' <<< "${wheel_results}")"
           if [[ -z "${storage_uri}" ]]; then
             echo "Unable to resolve storage URI for ${wheel_name}"
             echo "${search_json}"
             exit 1
           fi
 
-          metadata_json="$(curl --fail-with-body --show-error --silent --location --connect-timeout 10 --max-time 60 \
+          metadata_json="$(curl --fail-with-body --show-error --location --connect-timeout 10 --max-time 120 \
             --retry 3 --retry-delay 5 --retry-all-errors \
             -u "${ARTIFACTORY_USERNAME}:${ARTIFACTORY_API_KEY}" \
             "${storage_uri}")"
@@ -913,29 +1811,32 @@ jobs:
     needs:
       - publish-wheel
     outputs:
-      release_uuid: ${{ steps.submit-kitmaker.outputs.release_uuid }}
+      releases: ${{ steps.submit-kitmaker.outputs.releases }}
     environment: release
     permissions:
       contents: read
-    if: ${{ github.event_name != 'pull_request' && needs.publish-wheel.result == 'success' }}
+    if: ${{ !cancelled() && github.event_name == 'push' && needs.publish-wheel.result == 'success' }}
 
     steps:
     - name: Submit wheel release to Kitmaker
       id: submit-kitmaker
       env:
         KITMAKER_API_ENDPOINT: ${{ secrets.KITMAKER_API_ENDPOINT }}
-        KITMAKER_PROJECT_ID: ${{ secrets.KITMAKER_PROJECT_ID }}
+        IC_KITMAKER_PROJECT_ID: ${{ secrets.IC_KITMAKER_PROJECT_ID }}
         KITMAKER_TOKEN: ${{ secrets.KITMAKER_TOKEN }}
         KITMAKER_PIC_EMAIL: ${{ secrets.KITMAKER_PIC_EMAIL }}
         ARTIFACTORY_URL: ${{ secrets.ARTIFACTORY_URL }}
         ARTIFACTORY_REPO: ${{ secrets.ARTIFACTORY_REPO }}
         WHEEL_PATHS: ${{ needs.publish-wheel.outputs.wheel_paths }}
-        KITMAKER_UPLOAD: ${{ startsWith(github.ref, 'refs/heads/release/') || startsWith(github.ref, 'refs/tags/v') }}
+        KITMAKER_UPLOAD: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.ref, 'refs/tags/v') }}
+        # Only a vX.Y.Z tag is a final version and mirrors to PyPI.org.
+        # Pre-releases: a1 (main branch) and rc1 (release/*.*.x branch) versions stay on DevZone.
+        KITMAKER_MIRRORING: ${{ startsWith(github.ref, 'refs/tags/v') && 'upload-both' || 'claim-project' }}
       run: |
         set -euo pipefail
 
-        if [[ -z "${KITMAKER_API_ENDPOINT}" || -z "${KITMAKER_PROJECT_ID}" || -z "${KITMAKER_TOKEN}" || -z "${KITMAKER_PIC_EMAIL}" || -z "${ARTIFACTORY_URL}" || -z "${ARTIFACTORY_REPO}" ]]; then
-          echo "Missing one or more required secrets: KITMAKER_API_ENDPOINT, KITMAKER_PROJECT_ID, KITMAKER_TOKEN, KITMAKER_PIC_EMAIL, ARTIFACTORY_URL, ARTIFACTORY_REPO"
+        if [[ -z "${KITMAKER_API_ENDPOINT}" || -z "${IC_KITMAKER_PROJECT_ID}" || -z "${KITMAKER_TOKEN}" || -z "${KITMAKER_PIC_EMAIL}" || -z "${ARTIFACTORY_URL}" || -z "${ARTIFACTORY_REPO}" ]]; then
+          echo "Missing one or more required secrets: KITMAKER_API_ENDPOINT, IC_KITMAKER_PROJECT_ID, KITMAKER_TOKEN, KITMAKER_PIC_EMAIL, ARTIFACTORY_URL, ARTIFACTORY_REPO"
           exit 1
         fi
 
@@ -956,65 +1857,89 @@ jobs:
 
         wheel_base="${ARTIFACTORY_URL%/}/${ARTIFACTORY_REPO}"
 
-        api_url="${KITMAKER_API_ENDPOINT%/}/v0/projects/${KITMAKER_PROJECT_ID}/releases"
-        payload_items=()
-        while IFS= read -r wheel_path; do
-          [[ -z "${wheel_path}" ]] && continue
-          wheel_url="${wheel_base}/${wheel_path}"
-          wheel_name="$(basename "${wheel_path}")"
-          echo "Queueing wheel for Kitmaker payload: ${wheel_name}"
+        declare -A project_ids=(
+          [isaaccapture]="${IC_KITMAKER_PROJECT_ID}"
+        )
+        declare -A payloads
+        # Kitmaker requires every wheel in a release to match its project name.
+        for project_name in isaaccapture; do
+          payload_items=()
+          while IFS= read -r wheel_path; do
+            [[ -z "${wheel_path}" ]] && continue
+            wheel_url="${wheel_base}/${wheel_path}"
+            wheel_name="$(basename "${wheel_path}")"
+            [[ "${wheel_name}" == "${project_name}-"*.whl ]] || continue
+            echo "Queueing wheel for Kitmaker payload: ${wheel_name}"
 
-          payload_items+=("$(jq -cn \
-            --arg pic "${KITMAKER_PIC_EMAIL}" \
-            --arg url "${wheel_url}" \
-            --argjson upload "${KITMAKER_UPLOAD}" \
-            '{pic: $pic, job_type: "wheel-release-job", publish_to: "both_devzone_pypi", url: $url, size: "small", upload: $upload}')")
+            payload_items+=("$(jq -cn \
+              --arg pic "${KITMAKER_PIC_EMAIL}" \
+              --arg url "${wheel_url}" \
+              --argjson upload "${KITMAKER_UPLOAD}" \
+              --arg mirroring "${KITMAKER_MIRRORING}" \
+              '{pic: $pic, job_type: "wheel-release-job", mirroring_strategy: $mirroring, url: $url, size: "small", upload: $upload}')")
           done <<< "${WHEEL_PATHS}"
 
-        if (( ${#payload_items[@]} == 0 )); then
-          echo "No valid wheel URLs found to submit to Kitmaker"
-          exit 1
-        fi
+          if (( ${#payload_items[@]} == 0 )); then
+            echo "No wheels found for ${project_name}"
+            exit 1
+          fi
 
-        payload_array="$(printf '%s\n' "${payload_items[@]}" | jq -s '.')"
-        payload="$(jq -cn --arg project_name "isaacteleop" --argjson payload "${payload_array}" '{project_name: $project_name, payload: $payload}')"
+          payload_array="$(printf '%s\n' "${payload_items[@]}" | jq -s '.')"
+          payloads[${project_name}]="$(jq -cn --arg project_name "${project_name}" --argjson payload "${payload_array}" '{project_name: $project_name, payload: $payload}')"
+        done
 
-        echo "Posting ${#payload_items[@]} wheel(s) to Kitmaker in a single request"
-        response_json="$(curl --fail-with-body --show-error --silent --location --connect-timeout 10 --max-time 120 \
-          -X POST "${api_url}" \
-          -H "Authorization: Bearer ${KITMAKER_TOKEN}" \
-          -H "Content-Type: application/json" \
-          -d "${payload}")"
-        echo "${response_json}"
+        releases='[]'
+        for project_name in isaaccapture; do
+          api_url="${KITMAKER_API_ENDPOINT%/}/v0/projects/${project_ids[${project_name}]}/releases"
+          echo "Posting ${project_name} wheels to Kitmaker"
+          response_json="$(curl --fail-with-body --show-error --silent --location --connect-timeout 10 --max-time 120 \
+            -X POST "${api_url}" \
+            -H "Authorization: Bearer ${KITMAKER_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d "${payloads[${project_name}]}")"
+          echo "${response_json}"
 
-        release_uuid="$(jq -r '.release_uuid // empty' <<< "${response_json}")"
-        if [[ -z "${release_uuid}" ]]; then
-          echo "Kitmaker response missing release_uuid"
-          exit 1
-        fi
+          release_uuid="$(jq -r '.release_uuid // empty' <<< "${response_json}")"
+          if [[ -z "${release_uuid}" ]]; then
+            echo "Kitmaker response missing release_uuid"
+            exit 1
+          fi
 
-        echo "release_uuid=${release_uuid}" >> "$GITHUB_OUTPUT"
+          releases="$(jq -cn --argjson releases "${releases}" \
+            --arg project_name "${project_name}" --arg release_uuid "${release_uuid}" \
+            '$releases + [{project_name: $project_name, release_uuid: $release_uuid}]')"
+        done
+
+        echo "releases=${releases}" >> "$GITHUB_OUTPUT"
 
   kitmaker-status:
+    name: kitmaker-status (${{ matrix.project_name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.kitmaker.outputs.releases) }}
     runs-on: [self-hosted, linux]
     needs:
       - kitmaker
-    environment: release
     permissions:
       contents: read
-    if: ${{ github.event_name != 'pull_request' && needs.kitmaker.result == 'success' }}
+    if: ${{ !cancelled() && needs.kitmaker.result == 'success' }}
 
     steps:
     - name: Monitor Kitmaker release status
       env:
         KITMAKER_API_ENDPOINT: ${{ secrets.KITMAKER_API_ENDPOINT }}
-        KITMAKER_PROJECT_ID: ${{ secrets.KITMAKER_PROJECT_ID }}
-        KITMAKER_TOKEN: ${{ secrets.KITMAKER_TOKEN }}
-        KITMAKER_RELEASE_UUID: ${{ needs.kitmaker.outputs.release_uuid }}
+        KITMAKER_PROJECT_ID: ${{ secrets.IC_KITMAKER_PROJECT_ID }}
+        KITMAKER_RELEASE_UUID: ${{ matrix.release_uuid }}
         ARTIFACTORY_URL: ${{ secrets.ARTIFACTORY_URL }}
         ARTIFACTORY_REPO: ${{ secrets.ARTIFACTORY_REPO }}
       run: |
         set -euo pipefail
+
+        if [[ -z "${KITMAKER_API_ENDPOINT}" || -z "${KITMAKER_PROJECT_ID}" || -z "${ARTIFACTORY_URL}" || -z "${ARTIFACTORY_REPO}" ]]; then
+          echo "Missing one or more required secrets: KITMAKER_API_ENDPOINT, KITMAKER_PROJECT_ID, ARTIFACTORY_URL, ARTIFACTORY_REPO"
+          exit 1
+        fi
 
         # Redact sensitive values that may appear in API responses.
         echo "::add-mask::${KITMAKER_API_ENDPOINT}"
@@ -1024,11 +1949,6 @@ jobs:
         echo "::add-mask::${ARTIFACTORY_URL}"
         echo "::add-mask::${ARTIFACTORY_URL%/}"
         echo "::add-mask::${ARTIFACTORY_REPO}"
-
-        if [[ -z "${KITMAKER_API_ENDPOINT}" || -z "${KITMAKER_TOKEN}" ]]; then
-          echo "Missing required secrets: KITMAKER_API_ENDPOINT, KITMAKER_TOKEN"
-          exit 1
-        fi
 
         if [[ "${KITMAKER_API_ENDPOINT}" != https://* ]]; then
           echo "KITMAKER_API_ENDPOINT must use https://"
@@ -1060,7 +1980,6 @@ jobs:
           curl_status=0
           curl_output="$(curl --show-error --silent --location --connect-timeout 10 --max-time 60 \
             --write-out '\n%{http_code}' \
-            -H "Authorization: Bearer ${KITMAKER_TOKEN}" \
             "${status_url}")" || curl_status=$?
           http_code="${curl_output##*$'\n'}"
           response_json="${curl_output%$'\n'*}"

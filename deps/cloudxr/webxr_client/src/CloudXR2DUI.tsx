@@ -32,16 +32,26 @@
  */
 
 import {
+  getGridValidationError,
+  getGridValidationMessageForConnect,
+  getResolutionValidationError,
+  getResolutionValidationMessageForConnect,
+  validateDepthReprojectionGrid,
+  validatePerEyeResolution,
+} from '@nvidia/cloudxr';
+
+import {
   detectDeviceProfileId,
+  type DeviceProfileId,
   getDeviceProfile,
   resolveDeviceProfileId,
-  type DeviceProfileId,
 } from '@helpers/DeviceProfiles';
 import {
   type AutoRefreshMode,
   loadPerProject,
   parseAutoRefreshMode,
   parseControlPanelPosition,
+  parseStreamTestMode,
   ReactUIConfig,
   savePerProject,
 } from '@helpers/react/utils';
@@ -59,19 +69,18 @@ import {
   setSelectValueIfAvailable,
   setupCertificateAcceptanceLink,
 } from '@helpers/utils';
+
 import { URL_PARAMS } from './config/params';
 import { seedsFromParams } from './config/resolve';
-import {
-  getGridValidationError,
-  getGridValidationMessageForConnect,
-  getResolutionValidationError,
-  getResolutionValidationMessageForConnect,
-  validateDepthReprojectionGrid,
-  validatePerEyeResolution,
-} from '@nvidia/cloudxr';
+import type { ReplayPacing } from './xrInputRecorder';
 
 /** Full config: CloudXR connection settings + React UI options. */
-type AppConfig = CloudXRConfig & ReactUIConfig;
+type AppConfig = CloudXRConfig &
+  ReactUIConfig & {
+    showTrace: boolean;
+    showRecordingControls: boolean;
+    replayPacing: ReplayPacing;
+  };
 
 /**
  * localStorage key for the teleop-start countdown. Owned by the countdown feature in
@@ -88,6 +97,8 @@ export const COUNTDOWN_STORAGE_KEY = 'cxr.react.countdownSeconds';
 export class CloudXR2DUI {
   /** Button to initiate XR streaming session */
   private startButton!: HTMLButtonElement;
+  /** Form edits and XR-store notifications must not bypass startup capability checks. */
+  private capabilitiesReady = false;
   /** Input field for the CloudXR server IP address */
   private serverIpInput!: HTMLInputElement;
   /** Button to clear the prefilled server IP (re-enables the browser autocomplete dropdown) */
@@ -148,6 +159,11 @@ export class CloudXR2DUI {
   private xrOffsetZInput!: HTMLInputElement;
   /** Select for in-XR control panel start position (left / center / right) */
   private controlPanelPositionSelect!: HTMLSelectElement;
+  /** In-XR control panel layout tuning: distance/height/angle overrides. */
+  private controlPanelDistanceInput!: HTMLInputElement;
+  private controlPanelHeightInput!: HTMLInputElement;
+  private controlPanelAngleDegreesInput!: HTMLInputElement;
+  private controlPanelTrackHeadsetInput!: HTMLInputElement;
   /** Text element displaying proxy configuration help */
   private proxyDefaultText!: HTMLElement;
   /** Device profile warning text */
@@ -156,6 +172,7 @@ export class CloudXR2DUI {
   private errorMessageBox!: HTMLElement;
   /** Error message text element */
   private errorMessageText!: HTMLElement;
+  private sessionError = '';
   /** Certificate acceptance link container */
   private certAcceptanceLink!: HTMLElement;
   /** Certificate acceptance link anchor */
@@ -164,12 +181,31 @@ export class CloudXR2DUI {
   private mediaAddressInput!: HTMLInputElement;
   /** Input field for media server port */
   private mediaPortInput!: HTMLInputElement;
+  /** Dropdown selecting the pre-stream network test mode (off / warn / block) */
+  private streamTestModeSelect!: HTMLSelectElement;
+  /** Input field for the network test window length in seconds */
+  private streamTestDurationSecondsInput!: HTMLInputElement;
   /** Dropdown for controller model visibility (show / hide) */
   private controllerModelVisibilitySelect!: HTMLSelectElement;
+  private showTraceInXRSelect!: HTMLSelectElement;
+  private showRecordingControlsSelect!: HTMLSelectElement;
+  private replayPacingSelect!: HTMLSelectElement;
   /** Skip client CloudXR `render` (headless: client blit off; tracking on) */
   private headlessInput!: HTMLInputElement;
   /** When to reload the page after the XR session ends (never / clean / any) */
   private autoRefreshModeSelect!: HTMLSelectElement;
+  /** Retry a recoverable stream error instead of ending the session */
+  private reconnectEnabledInput!: HTMLInputElement;
+  /** Max retry attempts before giving up */
+  private reconnectMaxAttemptsInput!: HTMLInputElement;
+  /** Delay before each retry attempt, in milliseconds */
+  private reconnectDelayMsInput!: HTMLInputElement;
+  /** Base timeout for passthrough-only detection, in milliseconds - independent of retry. */
+  private streamAttachTimeoutMsInput!: HTMLInputElement;
+  /** Timeout for detecting no decoder warm-up signal at all since attach, in milliseconds. */
+  private warmupBeginTimeoutMsInput!: HTMLInputElement;
+  /** Timeout for detecting decoder warm-up that began but never finished, in milliseconds. */
+  private warmupEndTimeoutMsInput!: HTMLInputElement;
   /** Button that clears stored settings and reloads to defaults. */
   private resetSettingsButton!: HTMLButtonElement;
   /** Container for the runtime-generated URL-parameter help list (optional in markup). */
@@ -280,15 +316,17 @@ export class CloudXR2DUI {
     const boolFromStorage = (raw: string) =>
       raw === 'true' ? true : raw === 'false' ? false : undefined;
     const panelHidden = loadPerProject<boolean>(
-      'panelHiddenAtStart', this.teleopPath,
+      'panelHiddenAtStart',
+      this.teleopPath,
       boolFromStorage,
-      settings.panelHiddenAtStart ?? false,
+      settings.panelHiddenAtStart ?? false
     );
     this.panelHiddenAtStartSelect.value = String(panelHidden);
     const headless = loadPerProject<boolean>(
-      'headless', this.teleopPath,
+      'headless',
+      this.teleopPath,
       boolFromStorage,
-      settings.headless ?? false,
+      settings.headless ?? false
     );
     this.headlessInput.checked = headless;
     this.applyHeadlessImmersiveDropdown();
@@ -343,7 +381,8 @@ export class CloudXR2DUI {
       const option = document.createElement('option');
       option.value = entry.hash;
       const isCurrent = entry.hash === currentHash;
-      option.textContent = INDENT.repeat(entry.depth) + entry.label + (isCurrent ? '  (current)' : '');
+      option.textContent =
+        INDENT.repeat(entry.depth) + entry.label + (isCurrent ? '  (current)' : '');
       if (isCurrent) option.disabled = true;
       select.appendChild(option);
     }
@@ -448,6 +487,14 @@ export class CloudXR2DUI {
     this.xrOffsetYInput = this.getElement<HTMLInputElement>('xrOffsetY');
     this.xrOffsetZInput = this.getElement<HTMLInputElement>('xrOffsetZ');
     this.controlPanelPositionSelect = this.getElement<HTMLSelectElement>('controlPanelPosition');
+    this.controlPanelDistanceInput = this.getElement<HTMLInputElement>('controlPanelDistance');
+    this.controlPanelHeightInput = this.getElement<HTMLInputElement>('controlPanelHeight');
+    this.controlPanelAngleDegreesInput = this.getElement<HTMLInputElement>(
+      'controlPanelAngleDegrees'
+    );
+    this.controlPanelTrackHeadsetInput = this.getElement<HTMLInputElement>(
+      'controlPanelTrackHeadset'
+    );
     this.proxyDefaultText = this.getElement<HTMLElement>('proxyDefaultText');
     this.deviceProfileWarning = this.getElement<HTMLElement>('deviceProfileWarning');
     this.errorMessageBox = this.getElement<HTMLElement>('errorMessageBox');
@@ -458,11 +505,30 @@ export class CloudXR2DUI {
     this.certLink = this.getElement<HTMLAnchorElement>('certLink');
     this.mediaAddressInput = this.getElement<HTMLInputElement>('mediaAddress');
     this.mediaPortInput = this.getElement<HTMLInputElement>('mediaPort');
+    this.streamTestModeSelect = this.getElement<HTMLSelectElement>('streamTestMode');
+    this.streamTestDurationSecondsInput = this.getElement<HTMLInputElement>(
+      'streamTestDurationSeconds'
+    );
     this.controllerModelVisibilitySelect = this.getElement<HTMLSelectElement>(
       'controllerModelVisibility'
     );
+    this.showTraceInXRSelect = this.getElement<HTMLSelectElement>('showTraceInXR');
+    this.showRecordingControlsSelect = this.getElement<HTMLSelectElement>('showRecordingControls');
+    this.replayPacingSelect = this.getElement<HTMLSelectElement>('replayPacing');
     this.headlessInput = this.getElement<HTMLInputElement>('cloudxrHeadless');
     this.autoRefreshModeSelect = this.getElement<HTMLSelectElement>('cloudxrAutoRefreshMode');
+    this.reconnectEnabledInput = this.getElement<HTMLInputElement>('cloudxrReconnectEnabled');
+    this.reconnectMaxAttemptsInput = this.getElement<HTMLInputElement>(
+      'cloudxrReconnectMaxAttempts'
+    );
+    this.reconnectDelayMsInput = this.getElement<HTMLInputElement>('cloudxrReconnectDelayMs');
+    this.streamAttachTimeoutMsInput = this.getElement<HTMLInputElement>(
+      'cloudxrStreamAttachTimeoutMs'
+    );
+    this.warmupBeginTimeoutMsInput = this.getElement<HTMLInputElement>(
+      'cloudxrWarmupBeginTimeoutMs'
+    );
+    this.warmupEndTimeoutMsInput = this.getElement<HTMLInputElement>('cloudxrWarmupEndTimeoutMs');
     this.teleopModeSubtitle = this.getElement<HTMLElement>('teleopModeSubtitle');
     this.teleopProjectSelect = this.getElement<HTMLSelectElement>('teleopProjectSelect');
     this.resetSettingsButton = this.getElement<HTMLButtonElement>('resetSettingsButton');
@@ -511,14 +577,32 @@ export class CloudXR2DUI {
       panelHiddenAtStart: false,
       proxyUrl: '',
       referenceSpaceType: 'auto',
-      controlPanelPosition: 'center',
+      controlPanelPosition: 'right',
+      controlPanelDistance: 1.8,
+      controlPanelHeight: 1.85,
+      controlPanelAngleDegrees: 70,
+      controlPanelTrackHeadset: false,
       enablePoseSmoothing: true,
       posePredictionFactor: 1.0,
       enableTexSubImage2D: false,
       useQuestColorWorkaround: false,
       hideControllerModel: false,
+      showTrace: false,
+      showRecordingControls: false,
+      replayPacing: 'time',
+      // Off by default: the test holds the session in Connecting for its whole window,
+      // and a teleop operator connecting to a robot should not be gated on it. Opt in
+      // via the settings panel or ?streamTestMode=warn when diagnosing a link.
+      streamTestMode: 'off',
+      streamTestDurationSeconds: 5,
       headless: false,
-      autoRefreshMode: 'clean',
+      autoRefreshMode: 'never',
+      reconnectEnabled: true,
+      reconnectMaxAttempts: 3,
+      reconnectDelayMs: 3000,
+      streamAttachTimeoutMs: 120000,
+      warmupBeginTimeoutMs: 10000,
+      warmupEndTimeoutMs: 30000,
       teleopPath: DEFAULT_TELEOP_PATH,
     };
   }
@@ -552,14 +636,29 @@ export class CloudXR2DUI {
       { el: this.immersiveSelect, key: 'immersiveMode' },
       { el: this.deviceProfileSelect, key: 'deviceProfile' },
       { el: this.controlPanelPositionSelect, key: 'controlPanelPosition' },
+      { el: this.controlPanelDistanceInput, key: 'controlPanelDistance' },
+      { el: this.controlPanelHeightInput, key: 'controlPanelHeight' },
+      { el: this.controlPanelAngleDegreesInput, key: 'controlPanelAngleDegrees' },
+      { el: this.controlPanelTrackHeadsetInput, key: 'controlPanelTrackHeadset' },
       { el: this.referenceSpaceSelect, key: 'referenceSpace' },
       { el: this.xrOffsetXInput, key: 'xrOffsetX' },
       { el: this.xrOffsetYInput, key: 'xrOffsetY' },
       { el: this.xrOffsetZInput, key: 'xrOffsetZ' },
       { el: this.mediaAddressInput, key: 'mediaAddress' },
       { el: this.mediaPortInput, key: 'mediaPort' },
+      { el: this.streamTestModeSelect, key: 'streamTestMode' },
+      { el: this.streamTestDurationSecondsInput, key: 'streamTestDurationSeconds' },
       { el: this.controllerModelVisibilitySelect, key: 'controllerModelVisibility' },
+      { el: this.showTraceInXRSelect, key: 'showTraceInXR' },
+      { el: this.showRecordingControlsSelect, key: 'showRecordingControls' },
+      { el: this.replayPacingSelect, key: 'replayPacing' },
       { el: this.autoRefreshModeSelect, key: 'autoRefreshMode' },
+      { el: this.reconnectEnabledInput, key: 'reconnectEnabled' },
+      { el: this.reconnectMaxAttemptsInput, key: 'reconnectMaxAttempts' },
+      { el: this.reconnectDelayMsInput, key: 'reconnectDelayMs' },
+      { el: this.streamAttachTimeoutMsInput, key: 'streamAttachTimeoutMs' },
+      { el: this.warmupBeginTimeoutMsInput, key: 'warmupBeginTimeoutMs' },
+      { el: this.warmupEndTimeoutMsInput, key: 'warmupEndTimeoutMs' },
     ];
   }
 
@@ -783,6 +882,19 @@ export class CloudXR2DUI {
     addListener(this.xrOffsetZInput, 'input', updateConfig);
     addListener(this.xrOffsetZInput, 'change', updateConfig);
     addListener(this.controlPanelPositionSelect, 'change', updateConfig);
+    addListener(this.streamAttachTimeoutMsInput, 'input', updateConfig);
+    addListener(this.streamAttachTimeoutMsInput, 'change', updateConfig);
+    addListener(this.warmupBeginTimeoutMsInput, 'input', updateConfig);
+    addListener(this.warmupBeginTimeoutMsInput, 'change', updateConfig);
+    addListener(this.warmupEndTimeoutMsInput, 'input', updateConfig);
+    addListener(this.warmupEndTimeoutMsInput, 'change', updateConfig);
+    addListener(this.controlPanelDistanceInput, 'input', updateConfig);
+    addListener(this.controlPanelDistanceInput, 'change', updateConfig);
+    addListener(this.controlPanelHeightInput, 'input', updateConfig);
+    addListener(this.controlPanelHeightInput, 'change', updateConfig);
+    addListener(this.controlPanelAngleDegreesInput, 'input', updateConfig);
+    addListener(this.controlPanelAngleDegreesInput, 'change', updateConfig);
+    addListener(this.controlPanelTrackHeadsetInput, 'change', updateConfig);
     addListener(this.teleopProjectSelect, 'change', () => {
       const value = this.teleopProjectSelect.value;
       if (!value) return;
@@ -797,13 +909,19 @@ export class CloudXR2DUI {
     addListener(this.mediaAddressInput, 'change', updateConfig);
     addListener(this.mediaPortInput, 'input', updateConfig);
     addListener(this.mediaPortInput, 'change', updateConfig);
+    addListener(this.streamTestModeSelect, 'change', updateConfig);
+    addListener(this.streamTestDurationSecondsInput, 'input', updateConfig);
+    addListener(this.streamTestDurationSecondsInput, 'change', updateConfig);
     addListener(this.controllerModelVisibilitySelect, 'change', updateConfig);
+    addListener(this.showTraceInXRSelect, 'change', updateConfig);
+    addListener(this.showRecordingControlsSelect, 'change', updateConfig);
+    addListener(this.replayPacingSelect, 'change', updateConfig);
     addListener(this.headlessInput, 'change', () => {
       savePerProject('headless', this.teleopPath, this.headlessInput.checked ? 'true' : 'false');
       this.applyHeadlessImmersiveDropdown();
       this.updateConfiguration();
     });
-    addListener(this.autoRefreshModeSelect, 'change', updateConfig);
+    addListener(this.autoRefreshModeSelect, 'change', onProfileLinkedChange);
 
     addListener(this.resetSettingsButton, 'click', () => {
       if (window.confirm('Reset all settings to their defaults? This reloads the page.')) {
@@ -814,9 +932,7 @@ export class CloudXR2DUI {
     // Headset on-screen keyboards sometimes lack a minus key, so offsets can't be typed
     // negative. Each ± button (data-target = input id) flips its field's sign. Dispatch
     // 'change' so the existing offset listeners (updateConfiguration + localStorage) run.
-    for (const btn of Array.from(
-      document.querySelectorAll<HTMLButtonElement>('.input-sign-btn')
-    )) {
+    for (const btn of Array.from(document.querySelectorAll<HTMLButtonElement>('.input-sign-btn'))) {
       const targetId = btn.dataset.target;
       if (!targetId) continue;
       const input = document.getElementById(targetId) as HTMLInputElement | null;
@@ -897,7 +1013,14 @@ export class CloudXR2DUI {
     this.updateConnectButtonState();
   }
 
-  /** Disable Connect button and show validation error when resolution invalid; enable when valid. */
+  /** Gate Connect on completed startup checks, preserving form validation. */
+  public setCapabilitiesReady(ready: boolean): void {
+    this.capabilitiesReady = ready;
+    if (!ready && this.startButton) this.startButton.disabled = true;
+    this.updateConnectButtonState();
+  }
+
+  /** Update Connect availability from capability readiness and form validation. */
   public updateConnectButtonState(): void {
     const { w, h } = getResolutionFromInputs(this.perEyeWidthInput, this.perEyeHeightInput);
     const { reprojectionGridCols, reprojectionGridRows } = getGridFromInputs(
@@ -911,9 +1034,7 @@ export class CloudXR2DUI {
       reprojectionGridCols,
       reprojectionGridRows
     );
-    const combinedConnectMessage = [connectMessage, gridConnectMessage]
-      .filter(Boolean)
-      .join('\n');
+    const combinedConnectMessage = [connectMessage, gridConnectMessage].filter(Boolean).join('\n');
     if (combinedConnectMessage) {
       this.validationMessageText.textContent = combinedConnectMessage;
       this.validationMessageBox.className = 'validation-message-box show';
@@ -922,8 +1043,8 @@ export class CloudXR2DUI {
       this.validationMessageBox.className = 'validation-message-box';
     }
     // Only update button when idle (don't override "CONNECT (starting...)" or "CONNECT (XR session active)")
-    if (this.startButton && this.startButton.innerHTML === 'CONNECT') {
-      const shouldEnable = !resolutionError && !gridError;
+    if (this.startButton && this.startButton.textContent?.trim() === 'CONNECT') {
+      const shouldEnable = this.capabilitiesReady && !resolutionError && !gridError;
       this.setStartButtonState(!shouldEnable, 'CONNECT');
     }
   }
@@ -1001,19 +1122,69 @@ export class CloudXR2DUI {
         this.controlPanelPositionSelect.value,
         this.getDefaultConfiguration().controlPanelPosition ?? 'center'
       ),
+      controlPanelDistance: (() => {
+        const v = parseFloat(this.controlPanelDistanceInput.value);
+        // Zero or negative places the panel at or behind the viewer (see
+        // worldPositionFromHeadOffset in CloudXRUI.tsx) - reject those like an invalid
+        // (non-finite) value, not just NaN/Infinity.
+        return Number.isFinite(v) && v > 0
+          ? v
+          : this.getDefaultConfiguration().controlPanelDistance;
+      })(),
+      controlPanelHeight: (() => {
+        const v = parseFloat(this.controlPanelHeightInput.value);
+        return Number.isFinite(v) ? v : this.getDefaultConfiguration().controlPanelHeight;
+      })(),
+      controlPanelAngleDegrees: (() => {
+        const v = parseFloat(this.controlPanelAngleDegreesInput.value);
+        return Number.isFinite(v) ? v : this.getDefaultConfiguration().controlPanelAngleDegrees;
+      })(),
+      controlPanelTrackHeadset: this.controlPanelTrackHeadsetInput.checked,
       // Parse media address and port if provided
       mediaAddress: this.mediaAddressInput.value.trim() || undefined,
       mediaPort: (() => {
         const v = parseInt(this.mediaPortInput.value, 10);
         return !isNaN(v) ? v : undefined;
       })(),
+      streamTestMode: parseStreamTestMode(
+        this.streamTestModeSelect.value,
+        this.getDefaultConfiguration().streamTestMode ?? 'off'
+      ),
+      streamTestDurationSeconds: (() => {
+        const v = parseInt(this.streamTestDurationSecondsInput.value, 10);
+        return !isNaN(v) ? v : this.getDefaultConfiguration().streamTestDurationSeconds;
+      })(),
       hideControllerModel: this.controllerModelVisibilitySelect.value === 'hide',
+      showTrace: this.showTraceInXRSelect.value === 'true',
+      showRecordingControls: this.showRecordingControlsSelect.value === 'true',
+      replayPacing: this.replayPacingSelect.value === 'frame' ? 'frame' : 'time',
       // See immersiveMode above: when true, callers must start an immersive-vr WebXR session.
       headless: this.headlessInput.checked,
       autoRefreshMode: parseAutoRefreshMode(
         this.autoRefreshModeSelect.value,
-        this.getDefaultConfiguration().autoRefreshMode ?? 'clean'
+        this.getDefaultConfiguration().autoRefreshMode ?? 'never'
       ),
+      reconnectEnabled: this.reconnectEnabledInput.checked,
+      reconnectMaxAttempts: (() => {
+        const v = parseInt(this.reconnectMaxAttemptsInput.value, 10);
+        return !isNaN(v) && v >= 0 ? v : this.getDefaultConfiguration().reconnectMaxAttempts;
+      })(),
+      reconnectDelayMs: (() => {
+        const v = parseInt(this.reconnectDelayMsInput.value, 10);
+        return !isNaN(v) && v >= 0 ? v : this.getDefaultConfiguration().reconnectDelayMs;
+      })(),
+      streamAttachTimeoutMs: (() => {
+        const v = parseInt(this.streamAttachTimeoutMsInput.value, 10);
+        return !isNaN(v) && v >= 0 ? v : this.getDefaultConfiguration().streamAttachTimeoutMs;
+      })(),
+      warmupBeginTimeoutMs: (() => {
+        const v = parseInt(this.warmupBeginTimeoutMsInput.value, 10);
+        return !isNaN(v) && v >= 0 ? v : this.getDefaultConfiguration().warmupBeginTimeoutMs;
+      })(),
+      warmupEndTimeoutMs: (() => {
+        const v = parseInt(this.warmupEndTimeoutMsInput.value, 10);
+        return !isNaN(v) && v >= 0 ? v : this.getDefaultConfiguration().warmupEndTimeoutMs;
+      })(),
       panelHiddenAtStart: this.panelHiddenAtStartSelect.value === 'true',
       teleopPath: this.teleopPath,
     };
@@ -1040,6 +1211,8 @@ export class CloudXR2DUI {
     if (!cloudxr || profileId === 'custom') {
       return;
     }
+
+    this.autoRefreshModeSelect.value = profile.autoRefreshMode ?? 'never';
 
     if (cloudxr.perEyeWidth !== undefined) {
       this.perEyeWidthInput.value = String(cloudxr.perEyeWidth);
@@ -1089,6 +1262,7 @@ export class CloudXR2DUI {
   /** Persist profile-driven form fields to localStorage so they are restored on load. */
   private persistProfileFieldsToLocalStorage(): void {
     try {
+      localStorage.setItem('autoRefreshMode', this.autoRefreshModeSelect.value);
       localStorage.setItem('perEyeWidth', this.perEyeWidthInput.value);
       localStorage.setItem('perEyeHeight', this.perEyeHeightInput.value);
       localStorage.setItem('reprojectionGridCols', this.reprojectionGridColsInput.value);
@@ -1135,7 +1309,7 @@ export class CloudXR2DUI {
    */
   public setStartButtonState(disabled: boolean, text: string): void {
     if (this.startButton) {
-      this.startButton.disabled = disabled;
+      this.startButton.disabled = disabled || !this.capabilitiesReady;
       this.startButton.innerHTML = text;
     }
   }
@@ -1194,11 +1368,22 @@ export class CloudXR2DUI {
    * @param type - Message type: 'success', 'error', or 'info'
    */
   public showStatus(message: string, type: 'success' | 'error' | 'info'): void {
-    if (this.errorMessageText && this.errorMessageBox) {
+    if (!this.sessionError && this.errorMessageText && this.errorMessageBox) {
       this.errorMessageText.textContent = message;
       this.errorMessageBox.className = `error-message-box show ${type}`;
     }
     console[type === 'error' ? 'error' : 'info'](message);
+  }
+
+  /** Keep the session failure above transient notices until streaming succeeds. */
+  public setSessionError(message: string): void {
+    this.sessionError = message;
+    if (message && this.errorMessageText && this.errorMessageBox) {
+      this.errorMessageText.textContent = message;
+      this.errorMessageBox.className = 'error-message-box show error';
+    } else if (!message) {
+      this.hideError();
+    }
   }
 
   /**
@@ -1213,8 +1398,23 @@ export class CloudXR2DUI {
    * Hides the error message
    */
   public hideError(): void {
-    if (this.errorMessageBox) {
+    if (!this.sessionError && this.errorMessageBox) {
       this.errorMessageBox.classList.remove('show');
+    }
+  }
+
+  /**
+   * Hides the status box only if it still shows `message`.
+   *
+   * The box is a single shared slot: capability results, CloudXR errors, and
+   * host workstation notices share it. Session errors stay pinned until cleared;
+   * otherwise, a caller retracting its own message must not blank its replacement.
+   *
+   * @param message - The exact text the caller previously displayed
+   */
+  public hideStatusIfShowing(message: string): void {
+    if (this.errorMessageText?.textContent === message) {
+      this.hideError();
     }
   }
 

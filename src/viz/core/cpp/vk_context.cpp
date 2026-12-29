@@ -8,7 +8,6 @@
 #include <algorithm>
 #include <cstring>
 #include <cuda_runtime.h>
-#include <iostream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -20,16 +19,16 @@ namespace
 {
 
 constexpr const char* kValidationLayerName = "VK_LAYER_KHRONOS_validation";
-constexpr const char* kAppName = "Televiz";
+constexpr const char* kAppName = "IsaacCaptureViz";
 constexpr uint32_t kAppVersion = VK_MAKE_VERSION(1, 0, 0);
-constexpr const char* kEngineName = "Televiz";
+constexpr const char* kEngineName = "IsaacCaptureViz";
 constexpr uint32_t kEngineVersion = VK_MAKE_VERSION(1, 0, 0);
 constexpr uint32_t kApiVersion = VK_API_VERSION_1_2;
 
 // Vendor IDs.
 constexpr uint32_t kVendorNvidia = 0x10DE;
 
-// Device extensions Televiz always requires (for CUDA-Vulkan interop).
+// Device extensions the module always requires (for CUDA-Vulkan interop).
 const std::vector<const char*> kRequiredDeviceExtensions = {
     VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME,
     VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
@@ -331,9 +330,9 @@ void VkContext::create_instance(const Config& config)
         }
         else
         {
-            std::cerr << "VkContext: validation requested but VK_LAYER_KHRONOS_validation "
-                         "not available; continuing without validation."
-                      << std::endl;
+            logger_->warn(
+                "validation requested but VK_LAYER_KHRONOS_validation not available; "
+                "continuing without validation.");
         }
     }
 
@@ -394,7 +393,7 @@ void VkContext::select_physical_device(const Config& config)
             vkGetPhysicalDeviceProperties(devices[requested], &props);
             throw std::runtime_error("VkContext: physical device at index " + std::to_string(requested) + " (" +
                                      props.deviceName +
-                                     ") does not meet Televiz requirements "
+                                     ") does not meet the viz module's requirements "
                                      "(need API 1.2+, graphics+compute queue, "
                                      "required + caller-requested extensions)");
         }
@@ -660,9 +659,9 @@ void VkContext::create_instance_xr(const Config& config)
 
     VkApplicationInfo app{};
     app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
-    app.pApplicationName = "Televiz";
+    app.pApplicationName = kAppName;
     app.applicationVersion = VK_MAKE_VERSION(1, 0, 0);
-    app.pEngineName = "Televiz";
+    app.pEngineName = kEngineName;
     app.engineVersion = VK_MAKE_VERSION(1, 0, 0);
     app.apiVersion = kApiVersion;
 

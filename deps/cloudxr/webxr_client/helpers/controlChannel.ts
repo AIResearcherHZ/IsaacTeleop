@@ -37,6 +37,34 @@ export interface StreamConfig {
 export interface MetricsSnapshot {
   cadence: string;
   metrics: Record<string, number>;
+  /** Monotonic time of the last SDK observation, in performance.now() milliseconds. */
+  observedAt?: number;
+}
+
+export type StreamPhase = 'idle' | 'connecting' | 'retrying' | 'streaming' | 'terminal';
+
+export function streamPhaseForStatus(connected: boolean, status: string): StreamPhase {
+  if (connected && status === 'Connected') return 'streaming';
+  if (status.startsWith('Reconnecting')) return 'retrying';
+  if (
+    [
+      'Error',
+      'Session Creation Failed',
+      'Connection Failed',
+      'Reference Space Unavailable',
+    ].includes(status)
+  )
+    return 'terminal';
+  if (status === 'Testing network') return 'connecting';
+  return 'idle';
+}
+
+interface StreamStatusSnapshot {
+  streaming: boolean;
+  phase: StreamPhase;
+  detail?: string;
+  terminalEventId?: string;
+  terminalDetail?: string;
 }
 
 export interface ControlChannelOptions {
@@ -53,6 +81,7 @@ export interface ControlChannelOptions {
   onConfig: (config: StreamConfig, configVersion: number) => void;
   /** Called when the WebSocket connection state changes. */
   onConnectionChange?: (connected: boolean) => void;
+  onPresenceRecovery?: (state: string) => void;
   /**
    * Optional: called periodically to get the latest metrics to report.
    * Return an empty array or null/undefined to skip a tick.
@@ -73,7 +102,13 @@ export class HeadsetControlChannel {
   // Last value passed to sendStreamStatus; replayed on every (re)connect so
   // the hub stays in sync after a WS drop and so we don't lose an event
   // fired before the WS finished its handshake.
-  private lastStreamStatus: boolean | null = null;
+  private lastStreamStatus: StreamStatusSnapshot | null = null;
+  private terminalEventId: string | null = null;
+  private terminalDetail: string | null = null;
+  private terminalSequence = 0;
+  // Summarize locally emitted metrics so health reports can prove post-CONNECT activity.
+  private lastMetricsAt: number | null = null;
+  private metricCadences: string[] = [];
 
   constructor(private readonly opts: ControlChannelOptions) {}
 
@@ -83,14 +118,34 @@ export class HeadsetControlChannel {
     this._openWebSocket();
   }
 
-  /** Forward CloudXR streaming state to the hub; cached so reconnect re-syncs. */
-  sendStreamStatus(streaming: boolean): void {
+  /** Forward CloudXR state to the hub; optional fields preserve legacy boolean senders. */
+  sendStreamStatus(streaming: boolean, phase?: StreamPhase, detail?: string): void {
     if (this.disposed) return;
-    this.lastStreamStatus = streaming;
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
-    this.ws.send(
-      JSON.stringify({ type: 'streamStatus', payload: { streaming } })
-    );
+    const resolvedPhase = phase ?? (streaming ? 'streaming' : 'idle');
+    if (resolvedPhase === 'terminal') {
+      if (!this.terminalEventId) {
+        this.terminalSequence += 1;
+        this.terminalEventId = `${Date.now()}-${this.terminalSequence}`;
+      }
+      this.terminalDetail = detail ?? this.terminalDetail;
+    } else if (resolvedPhase === 'connecting' || resolvedPhase === 'retrying' || streaming) {
+      // A new client-owned attempt or a successful stream retires the prior terminal event.
+      this.terminalEventId = null;
+      this.terminalDetail = null;
+    }
+    this.lastStreamStatus = {
+      streaming,
+      phase: resolvedPhase,
+      ...(detail ? { detail } : {}),
+      ...(this.terminalEventId ? { terminalEventId: this.terminalEventId } : {}),
+      ...(this.terminalDetail ? { terminalDetail: this.terminalDetail } : {}),
+    };
+    this._sendCachedStreamStatus();
+  }
+
+  private _sendCachedStreamStatus(): void {
+    if (!this.lastStreamStatus || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    this.ws.send(JSON.stringify({ type: 'streamStatus', payload: this.lastStreamStatus }));
   }
 
   /** Close the channel permanently. Safe to call multiple times. */
@@ -116,11 +171,7 @@ export class HeadsetControlChannel {
       ws = new WebSocket(this.opts.url);
     } catch (err) {
       if (this.disposed) return;
-      console.warn(
-        '[ControlChannel] WebSocket constructor failed for',
-        this.opts.url,
-        err
-      );
+      console.warn('[ControlChannel] WebSocket constructor failed for', this.opts.url, err);
       this.ws = null;
       this._afterSocketClosed();
       return;
@@ -140,13 +191,13 @@ export class HeadsetControlChannel {
         })
       );
       if (this.lastStreamStatus !== null) {
-        this.sendStreamStatus(this.lastStreamStatus);
+        this._sendCachedStreamStatus();
       }
       this.opts.onConnectionChange?.(true);
       this._startMetricsTimer();
     };
 
-    ws.onmessage = (ev) => {
+    ws.onmessage = ev => {
       if (typeof ev.data !== 'string') return;
       let msg: { type?: string; payload?: unknown };
       try {
@@ -186,19 +237,35 @@ export class HeadsetControlChannel {
 
     if (type === 'hello') {
       // hello to headset includes initial config
-      if (
-        payload.config != null &&
-        typeof payload.configVersion === 'number'
-      ) {
+      if (payload.config != null && typeof payload.configVersion === 'number') {
         this.opts.onConfig(payload.config as StreamConfig, payload.configVersion as number);
       }
     } else if (type === 'config') {
-      if (
-        payload.config != null &&
-        typeof payload.configVersion === 'number'
-      ) {
+      if (payload.config != null && typeof payload.configVersion === 'number') {
         this.opts.onConfig(payload.config as StreamConfig, payload.configVersion as number);
       }
+    } else if (type === 'presenceRecovery') {
+      if (typeof payload.state === 'string') this.opts.onPresenceRecovery?.(payload.state);
+    } else if (type === 'healthProbe') {
+      // Echo the generation and probe nonce with the browser's latest stream evidence.
+      if (typeof payload.probeId !== 'string' || typeof payload.lifecycleGeneration !== 'number')
+        return;
+      this.ws?.send(
+        JSON.stringify({
+          type: 'healthReport',
+          payload: {
+            probeId: payload.probeId,
+            lifecycleGeneration: payload.lifecycleGeneration,
+            pageTimestamp: Date.now(),
+            streamStatus: this.lastStreamStatus?.streaming === true,
+            streamPhase: this.lastStreamStatus?.phase ?? 'idle',
+            terminalEventId: this.terminalEventId,
+            terminalDetail: this.terminalDetail,
+            lastMetricsAt: this.lastMetricsAt,
+            metricCadences: this.metricCadences,
+          },
+        })
+      );
     } else if (type === 'error') {
       console.warn('[ControlChannel] Hub error:', payload);
     }
@@ -212,12 +279,20 @@ export class HeadsetControlChannel {
       const snapshots = this.opts.getMetricsSnapshot?.();
       if (!snapshots || snapshots.length === 0) return;
       const t = Date.now();
-      for (const { cadence, metrics } of snapshots) {
+      for (const { cadence, metrics, observedAt } of snapshots) {
         if (Object.keys(metrics).length === 0) continue;
+        const sampleAgeMs =
+          observedAt === undefined ? undefined : Math.max(0, performance.now() - observedAt);
+        // A live JS timer says nothing about streaming or pose production.
+        if (cadence !== 'xr') {
+          const metricsAt = t - (sampleAgeMs ?? 0);
+          this.lastMetricsAt = Math.max(this.lastMetricsAt ?? metricsAt, metricsAt);
+          if (!this.metricCadences.includes(cadence)) this.metricCadences.push(cadence);
+        }
         this.ws.send(
           JSON.stringify({
             type: 'clientMetrics',
-            payload: { t, cadence, metrics },
+            payload: { t, cadence, metrics, ...(sampleAgeMs === undefined ? {} : { sampleAgeMs }) },
           })
         );
       }

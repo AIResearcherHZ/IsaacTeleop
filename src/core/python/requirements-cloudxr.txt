@@ -1,4 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-websockets>=14.0
+# Use a patched minimum for security fixes and validate it alongside the current release.
+cryptography>=46.0.6
+# Handles aborted handshakes quietly and supports HTTP OPTIONS natively.
+websockets>=17.3
+
+# Linux robot visualization controller guide.
+Pillow>=10.0; sys_platform == "linux"
+cupy-cuda12x>=13.0; sys_platform == "linux"

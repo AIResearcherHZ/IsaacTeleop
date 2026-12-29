@@ -3,10 +3,12 @@
 
 #pragma once
 
+#include <log_bridge/logger.hpp>
 #include <openxr/openxr.h>
 #include <vulkan/vulkan.h>
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -22,7 +24,7 @@ struct PhysicalDeviceInfo
     uint32_t vendor_id = 0;
     uint32_t device_id = 0;
     bool is_discrete = false;
-    // True if device meets Televiz requirements (Vulkan 1.2+, graphics
+    // True if device meets the module's requirements (Vulkan 1.2+, graphics
     // queue, CUDA-Vulkan interop extensions).
     bool meets_requirements = false;
 };
@@ -114,6 +116,7 @@ private:
 
     bool initialized_ = false;
     bool validation_enabled_ = false;
+    std::shared_ptr<spdlog::logger> logger_ = isaaccapture::Logger::get("isaaccapture.viz.VkContext");
     VkInstance instance_ = VK_NULL_HANDLE;
     VkPhysicalDevice physical_device_ = VK_NULL_HANDLE;
     VkDevice device_ = VK_NULL_HANDLE;

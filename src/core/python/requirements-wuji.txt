@@ -1,0 +1,15 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Wuji Technology. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Runtime deps for the Wuji hand retargeter (WujiHandRetargeter, which wraps
+# wuji_sdk.retargeting). The wuji-sdk[retarget] extra pulls the retargeting
+# engine's own deps (numpy, scipy, nlopt, pin, pyyaml).
+
+wuji-sdk[retarget]==2026.7.14
+
+# wuji-sdk[retarget] leaves pinocchio (`pin`) unconstrained. Match isaaccapture's
+# retargeter/grounding extras so pinocchio stays co-installable with
+# [retargeters]/[grounding] and links the cmeel sonames it was built against.
+pin>=4.1
+cmeel-urdfdom>=6,<7
+cmeel-tinyxml2>=11,<12
